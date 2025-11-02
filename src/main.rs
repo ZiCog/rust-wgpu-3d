@@ -830,6 +830,29 @@ async fn run() {
                     state.last_cursor_x = position.x;
                     state.last_cursor_y = position.y;
                 }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    use winit::event::ElementState as ES;
+                    use winit::keyboard::{KeyCode, PhysicalKey};
+                    match (event.state, event.physical_key) {
+                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowLeft)) => {
+                            state.camera_yaw -= 0.05;
+                        }
+                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowRight)) => {
+                            state.camera_yaw += 0.05;
+                        }
+                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowUp)) => {
+                            let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
+                            state.camera_pos += forward * 0.1;
+                        }
+                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowDown)) => {
+                            let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
+                            state.camera_pos -= forward * 0.1;
+                        }
+                        _ => {}
+                    }
+                    // Ensure a redraw after handling keyboard input
+                    window_ref.request_redraw();
+                }
                 WindowEvent::RedrawRequested => {
                     match state.render() {
                         Ok(_) => {}
