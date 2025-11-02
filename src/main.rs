@@ -297,6 +297,15 @@ struct SkyParams {
     _pad: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightUniform {
+    dir: [f32; 3],
+    _pad0: f32,
+    color: [f32; 3],
+    ambient: f32,
+}
+
 // Convert OpenGL's clip space (z: -1..1) to WebGPU's (z: 0..1)
 const OPENGL_TO_WGPU_MATRIX: glam::Mat4 = glam::Mat4::from_cols_array_2d(&[
     [1.0, 0.0, 0.0, 0.0],
@@ -340,6 +349,9 @@ struct State<'a> {
     axis_cone_instance_count: u32,
     axis_uniform_buffer: wgpu::Buffer,
     axis_bind_group: wgpu::BindGroup,
+    // Lighting
+    light_bind_group: wgpu::BindGroup,
+    // Global scale for non-axis objects
     world_scale: f32,
     // Plane
     plane_pipeline: wgpu::RenderPipeline,
@@ -529,7 +541,7 @@ impl<'a> State<'a> {
         let cube_instance_count = initial_raw.len() as u32;
 
         // Axis meshes: 8-sided cylinder and cone oriented along +X
-        let sides = 8u32;
+        let sides = 32u32;
         let two_pi = std::f32::consts::TAU;
         // Cylinder: rings at x=0 and x=1
         let mut cyl_vertices: Vec<CubeVertex> = Vec::with_capacity((sides * 2) as usize);
@@ -715,6 +727,22 @@ impl<'a> State<'a> {
                 label: Some("uniform_bind_group_layout"),
             });
 
+        // Lighting bind group layout (fragment)
+        let light_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+                label: Some("light_bind_group_layout"),
+            });
+
         let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout: &uniform_bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -741,6 +769,34 @@ impl<'a> State<'a> {
             label: Some("uniform_bind_group_plane"),
         });
 
+        // Create light uniform + bind group
+        let sun_dir = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize();
+        let light_data = LightUniform {
+            dir: sun_dir.to_array(),
+            _pad0: 0.0,
+            color: [1.0, 1.0, 0.98],
+            ambient: 0.05,
+        };
+        let light_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Light Uniform Buffer"),
+            size: std::mem::size_of::<LightUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &light_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[light_data]),
+        );
+        let light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &light_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: light_uniform_buffer.as_entire_binding(),
+            }],
+            label: Some("light_bind_group"),
+        });
+
         // Axis uniform (unscaled VP)
         let axis_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Axis Uniform Buffer"),
@@ -757,10 +813,10 @@ impl<'a> State<'a> {
             label: Some("axis_bind_group"),
         });
 
-        // Pipeline layout
+        // Pipeline layout (MVP at group 0, Light at group 1)
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Pipeline Layout"),
-            bind_group_layouts: &[&uniform_bind_group_layout],
+            bind_group_layouts: &[&uniform_bind_group_layout, &light_bind_group_layout],
             push_constant_ranges: &[],
         });
 
@@ -1050,6 +1106,7 @@ impl<'a> State<'a> {
             axis_cone_instance_count,
             axis_uniform_buffer,
             axis_bind_group,
+            light_bind_group,
             world_scale,
             // Plane
             plane_pipeline,
@@ -1250,6 +1307,7 @@ impl<'a> State<'a> {
             // Plane (ground)
             rpass.set_pipeline(&self.plane_pipeline);
             rpass.set_bind_group(0, &self.uniform_bind_group_plane, &[]);
+            rpass.set_bind_group(1, &self.light_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.plane_vertex_buffer.slice(..));
             rpass.set_index_buffer(self.plane_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             rpass.draw_indexed(0..PLANE_INDICES.len() as u32, 0, 0..1);
@@ -1257,6 +1315,7 @@ impl<'a> State<'a> {
             // Axes: cylinders (shafts)
             rpass.set_pipeline(&self.axis_pipeline);
             rpass.set_bind_group(0, &self.axis_bind_group, &[]); // unscaled VP
+            rpass.set_bind_group(1, &self.light_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.axis_cyl_vertex_buffer.slice(..));
             rpass.set_vertex_buffer(1, self.axis_cyl_instance_buffer.slice(..));
             rpass.set_index_buffer(
@@ -1271,6 +1330,7 @@ impl<'a> State<'a> {
 
             // Axes: cones (heads)
             rpass.set_bind_group(0, &self.axis_bind_group, &[]);
+            rpass.set_bind_group(1, &self.light_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.axis_cone_vertex_buffer.slice(..));
             rpass.set_vertex_buffer(1, self.axis_cone_instance_buffer.slice(..));
             rpass.set_index_buffer(
@@ -1286,6 +1346,7 @@ impl<'a> State<'a> {
             // Cubes (instanced)
             rpass.set_pipeline(&self.cube_pipeline);
             rpass.set_bind_group(0, &self.uniform_bind_group_cube, &[]);
+            rpass.set_bind_group(1, &self.light_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.cube_vertex_buffer.slice(..));
             rpass.set_vertex_buffer(1, self.cube_instance_buffer.slice(..));
             rpass.set_index_buffer(self.cube_index_buffer.slice(..), wgpu::IndexFormat::Uint16);

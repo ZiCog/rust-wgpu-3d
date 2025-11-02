@@ -29,6 +29,17 @@ fn fs_triangle(in: VsOutTri) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);
 }
 
+// Lighting uniforms (directional + ambient)
+struct Light {
+    dir: vec3<f32>, // direction toward light, world space
+    _pad0: f32,
+    color: vec3<f32>,
+    ambient: f32,
+};
+
+@group(1) @binding(0)
+var<uniform> u_light: Light;
+
 // Cube pipeline with instancing (per-instance model + color)
 struct VsInCube {
     @location(0) position: vec3<f32>,
@@ -44,14 +55,17 @@ struct VsOutCube {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
 };
 
 @vertex
 fn vs_cube(v: VsInCube) -> VsOutCube {
     var out: VsOutCube;
     let model = mat4x4<f32>(v.i_row0, v.i_row1, v.i_row2, v.i_row3);
+    let world = model * vec4<f32>(v.position, 1.0);
     // For cubes, uniforms.transform carries View-Projection (VP) only
-    out.clip_position = uniforms.transform * (model * vec4<f32>(v.position, 1.0));
+    out.clip_position = uniforms.transform * world;
+    out.world_pos = world.xyz;
     out.uv = v.uv;
     out.color = v.i_color;
     return out;
@@ -59,21 +73,35 @@ fn vs_cube(v: VsInCube) -> VsOutCube {
 
 @fragment
 fn fs_cube(in: VsOutCube) -> @location(0) vec4<f32> {
+    // Base procedural color
     let center = vec2<f32>(0.5, 0.5);
     let d = distance(in.uv, center);
     let r = 0.5 + 0.5 * sin(20.0 * d + 0.0);
     let g = 0.5 + 0.5 * sin(20.0 * d + 2.09439510239);
     let b = 0.5 + 0.5 * sin(20.0 * d + 4.18879020479);
-    let base = vec3<f32>(r, g, b);
-    // Tint by per-instance color
-    let col = base * in.color;
+    var col = vec3<f32>(r, g, b) * in.color;
+
+    // Approximate world normal from derivatives
+    let dpdx = dpdx(in.world_pos);
+    let dpdy = dpdy(in.world_pos);
+    let n = normalize(cross(dpdx, dpdy));
+    let ndotl = max(dot(n, normalize(u_light.dir)), 0.0);
+    let lit = u_light.color * ndotl + vec3<f32>(u_light.ambient);
+    col = col * lit;
+
     return vec4<f32>(col, 1.0);
 }
 
-// Solid color fragment (uses per-instance color directly), for axes
+// Solid color fragment with lighting (for axes)
 @fragment
 fn fs_solid(in: VsOutCube) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+    let dpdx = dpdx(in.world_pos);
+    let dpdy = dpdy(in.world_pos);
+    let n = normalize(cross(dpdx, dpdy));
+    let ndotl = max(dot(n, normalize(u_light.dir)), 0.0);
+    let lit = u_light.color * ndotl + vec3<f32>(u_light.ambient);
+    let col = in.color * lit;
+    return vec4<f32>(col, 1.0);
 }
 
 // Plane pipeline (checkerboard from local xz)
@@ -105,7 +133,14 @@ fn fs_plane(in: VsOutPlane) -> @location(0) vec4<f32> {
     let sx = smoothstep(0.5 - 0.5 * w.x, 0.5 + 0.5 * w.x, fx);
     let sy = smoothstep(0.5 - 0.5 * w.y, 0.5 + 0.5 * w.y, fy);
     let c = mix(mix(0.0, 1.0, sx), mix(1.0, 0.0, sx), sy);
-    let col = mix(vec3<f32>(0.05), vec3<f32>(0.95), c);
+    var col = mix(vec3<f32>(0.05), vec3<f32>(0.95), c);
+
+    // Lambert + ambient with upward normal
+    let n = vec3<f32>(0.0, 1.0, 0.0);
+    let ndotl = max(dot(n, normalize(u_light.dir)), 0.0);
+    let lit = u_light.color * ndotl + vec3<f32>(u_light.ambient);
+    col = col * lit;
+
     return vec4<f32>(col, 1.0);
 }
 
