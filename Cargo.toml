@@ -11,6 +11,7 @@ glam = "0.27"
 log = "0.4"
 env_logger = "0.11"
 bytemuck = { version = "1.14", features = ["derive"] }
+rand = { version = "0.8", features = ["std", "std_rng"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

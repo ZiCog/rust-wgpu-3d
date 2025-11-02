@@ -29,22 +29,31 @@ fn fs_triangle(in: VsOutTri) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);
 }
 
-// Cube pipeline (procedural ripple color from UV)
+// Cube pipeline with instancing (per-instance model + color)
 struct VsInCube {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
+    @location(2) i_row0: vec4<f32>,
+    @location(3) i_row1: vec4<f32>,
+    @location(4) i_row2: vec4<f32>,
+    @location(5) i_row3: vec4<f32>,
+    @location(6) i_color: vec3<f32>,
 };
 
 struct VsOutCube {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) color: vec3<f32>,
 };
 
 @vertex
 fn vs_cube(v: VsInCube) -> VsOutCube {
     var out: VsOutCube;
-    out.clip_position = uniforms.transform * vec4<f32>(v.position, 1.0);
+    let model = mat4x4<f32>(v.i_row0, v.i_row1, v.i_row2, v.i_row3);
+    // For cubes, uniforms.transform carries View-Projection (VP) only
+    out.clip_position = uniforms.transform * (model * vec4<f32>(v.position, 1.0));
     out.uv = v.uv;
+    out.color = v.i_color;
     return out;
 }
 
@@ -55,7 +64,10 @@ fn fs_cube(in: VsOutCube) -> @location(0) vec4<f32> {
     let r = 0.5 + 0.5 * sin(20.0 * d + 0.0);
     let g = 0.5 + 0.5 * sin(20.0 * d + 2.09439510239);
     let b = 0.5 + 0.5 * sin(20.0 * d + 4.18879020479);
-    return vec4<f32>(r, g, b, 1.0);
+    let base = vec3<f32>(r, g, b);
+    // Tint by per-instance color
+    let col = base * in.color;
+    return vec4<f32>(col, 1.0);
 }
 
 // Plane pipeline (checkerboard from local xz)

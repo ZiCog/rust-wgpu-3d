@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
-use winit::event::{Event, WindowEvent, MouseScrollDelta, ElementState, MouseButton};
+use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoop;
 use winit::window::WindowBuilder;
 
@@ -63,6 +63,61 @@ impl CubeVertex {
     }
 }
 
+#[derive(Clone, Debug)]
+struct InstanceCPU {
+    pos: glam::Vec3,
+    scale: f32,
+    color: [f32; 3],
+    rot_speed: glam::Vec3, // radians per second around x, y, z
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct InstanceRaw {
+    model: [[f32; 4]; 4],
+    color: [f32; 3],
+    _pad: f32,
+}
+
+impl InstanceRaw {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        use std::mem::size_of;
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<InstanceRaw>() as wgpu::BufferAddress, // 80 bytes
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                // model matrix rows
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                // color (vec3), padded to 16 bytes stride by _pad
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct PlaneVertex {
@@ -84,63 +139,150 @@ impl PlaneVertex {
 }
 
 const VERTICES: &[Vertex] = &[
-    Vertex { position: [0.0, 0.5, 0.0], color: [1.0, 0.0, 0.0] },   // Top - Red
-    Vertex { position: [-0.5, -0.5, 0.0], color: [0.0, 1.0, 0.0] }, // Bottom-left - Green
-    Vertex { position: [0.5, -0.5, 0.0], color: [0.0, 0.0, 1.0] },  // Bottom-right - Blue
+    Vertex {
+        position: [0.0, 0.5, 0.0],
+        color: [1.0, 0.0, 0.0],
+    }, // Top - Red
+    Vertex {
+        position: [-0.5, -0.5, 0.0],
+        color: [0.0, 1.0, 0.0],
+    }, // Bottom-left - Green
+    Vertex {
+        position: [0.5, -0.5, 0.0],
+        color: [0.0, 0.0, 1.0],
+    }, // Bottom-right - Blue
 ];
 
 const CUBE_VERTICES: &[CubeVertex] = &[
     // Front (+Z)
-    CubeVertex { position: [-0.5, -0.5,  0.5], uv: [0.0, 0.0] },
-    CubeVertex { position: [ 0.5, -0.5,  0.5], uv: [1.0, 0.0] },
-    CubeVertex { position: [ 0.5,  0.5,  0.5], uv: [1.0, 1.0] },
-    CubeVertex { position: [-0.5,  0.5,  0.5], uv: [0.0, 1.0] },
+    CubeVertex {
+        position: [-0.5, -0.5, 0.5],
+        uv: [0.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, -0.5, 0.5],
+        uv: [1.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, 0.5, 0.5],
+        uv: [1.0, 1.0],
+    },
+    CubeVertex {
+        position: [-0.5, 0.5, 0.5],
+        uv: [0.0, 1.0],
+    },
     // Back (-Z)
-    CubeVertex { position: [ 0.5, -0.5, -0.5], uv: [0.0, 0.0] },
-    CubeVertex { position: [-0.5, -0.5, -0.5], uv: [1.0, 0.0] },
-    CubeVertex { position: [-0.5,  0.5, -0.5], uv: [1.0, 1.0] },
-    CubeVertex { position: [ 0.5,  0.5, -0.5], uv: [0.0, 1.0] },
+    CubeVertex {
+        position: [0.5, -0.5, -0.5],
+        uv: [0.0, 0.0],
+    },
+    CubeVertex {
+        position: [-0.5, -0.5, -0.5],
+        uv: [1.0, 0.0],
+    },
+    CubeVertex {
+        position: [-0.5, 0.5, -0.5],
+        uv: [1.0, 1.0],
+    },
+    CubeVertex {
+        position: [0.5, 0.5, -0.5],
+        uv: [0.0, 1.0],
+    },
     // Left (-X)
-    CubeVertex { position: [-0.5, -0.5, -0.5], uv: [0.0, 0.0] },
-    CubeVertex { position: [-0.5, -0.5,  0.5], uv: [1.0, 0.0] },
-    CubeVertex { position: [-0.5,  0.5,  0.5], uv: [1.0, 1.0] },
-    CubeVertex { position: [-0.5,  0.5, -0.5], uv: [0.0, 1.0] },
+    CubeVertex {
+        position: [-0.5, -0.5, -0.5],
+        uv: [0.0, 0.0],
+    },
+    CubeVertex {
+        position: [-0.5, -0.5, 0.5],
+        uv: [1.0, 0.0],
+    },
+    CubeVertex {
+        position: [-0.5, 0.5, 0.5],
+        uv: [1.0, 1.0],
+    },
+    CubeVertex {
+        position: [-0.5, 0.5, -0.5],
+        uv: [0.0, 1.0],
+    },
     // Right (+X)
-    CubeVertex { position: [ 0.5, -0.5,  0.5], uv: [0.0, 0.0] },
-    CubeVertex { position: [ 0.5, -0.5, -0.5], uv: [1.0, 0.0] },
-    CubeVertex { position: [ 0.5,  0.5, -0.5], uv: [1.0, 1.0] },
-    CubeVertex { position: [ 0.5,  0.5,  0.5], uv: [0.0, 1.0] },
+    CubeVertex {
+        position: [0.5, -0.5, 0.5],
+        uv: [0.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, -0.5, -0.5],
+        uv: [1.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, 0.5, -0.5],
+        uv: [1.0, 1.0],
+    },
+    CubeVertex {
+        position: [0.5, 0.5, 0.5],
+        uv: [0.0, 1.0],
+    },
     // Top (+Y)
-    CubeVertex { position: [-0.5,  0.5,  0.5], uv: [0.0, 0.0] },
-    CubeVertex { position: [ 0.5,  0.5,  0.5], uv: [1.0, 0.0] },
-    CubeVertex { position: [ 0.5,  0.5, -0.5], uv: [1.0, 1.0] },
-    CubeVertex { position: [-0.5,  0.5, -0.5], uv: [0.0, 1.0] },
+    CubeVertex {
+        position: [-0.5, 0.5, 0.5],
+        uv: [0.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, 0.5, 0.5],
+        uv: [1.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, 0.5, -0.5],
+        uv: [1.0, 1.0],
+    },
+    CubeVertex {
+        position: [-0.5, 0.5, -0.5],
+        uv: [0.0, 1.0],
+    },
     // Bottom (-Y)
-    CubeVertex { position: [-0.5, -0.5, -0.5], uv: [0.0, 0.0] },
-    CubeVertex { position: [ 0.5, -0.5, -0.5], uv: [1.0, 0.0] },
-    CubeVertex { position: [ 0.5, -0.5,  0.5], uv: [1.0, 1.0] },
-    CubeVertex { position: [-0.5, -0.5,  0.5], uv: [0.0, 1.0] },
+    CubeVertex {
+        position: [-0.5, -0.5, -0.5],
+        uv: [0.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, -0.5, -0.5],
+        uv: [1.0, 0.0],
+    },
+    CubeVertex {
+        position: [0.5, -0.5, 0.5],
+        uv: [1.0, 1.0],
+    },
+    CubeVertex {
+        position: [-0.5, -0.5, 0.5],
+        uv: [0.0, 1.0],
+    },
 ];
 
 const CUBE_INDICES: &[u16] = &[
-    0, 1, 2, 0, 2, 3,       // front
-    4, 5, 6, 4, 6, 7,       // back
-    8, 9,10, 8,10,11,       // left
-   12,13,14,12,14,15,       // right
-   16,17,18,16,18,19,       // top
-   20,21,22,20,22,23,       // bottom
+    0, 1, 2, 0, 2, 3, // front
+    4, 5, 6, 4, 6, 7, // back
+    8, 9, 10, 8, 10, 11, // left
+    12, 13, 14, 12, 14, 15, // right
+    16, 17, 18, 16, 18, 19, // top
+    20, 21, 22, 20, 22, 23, // bottom
 ];
 
 const PLANE_VERTICES: &[PlaneVertex] = &[
-    PlaneVertex { position: [-100.0, -0.5, -100.0] },
-    PlaneVertex { position: [ 100.0, -0.5, -100.0] },
-    PlaneVertex { position: [ 100.0, -0.5,  100.0] },
-    PlaneVertex { position: [-100.0, -0.5,  100.0] },
+    PlaneVertex {
+        position: [-100.0, -0.5, -100.0],
+    },
+    PlaneVertex {
+        position: [100.0, -0.5, -100.0],
+    },
+    PlaneVertex {
+        position: [100.0, -0.5, 100.0],
+    },
+    PlaneVertex {
+        position: [-100.0, -0.5, 100.0],
+    },
 ];
 
-const PLANE_INDICES: &[u16] = &[
-    0, 1, 2, 0, 2, 3,
-];
+const PLANE_INDICES: &[u16] = &[0, 1, 2, 0, 2, 3];
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -175,12 +317,15 @@ struct State<'a> {
     vertex_buffer: wgpu::Buffer,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
-    // Cube
+    // Cube (instanced)
     cube_pipeline: wgpu::RenderPipeline,
     cube_vertex_buffer: wgpu::Buffer,
     cube_index_buffer: wgpu::Buffer,
     uniform_buffer_cube: wgpu::Buffer,
     uniform_bind_group_cube: wgpu::BindGroup,
+    cube_instance_buffer: wgpu::Buffer,
+    cube_instance_count: u32,
+    cube_instances: Vec<InstanceCPU>,
     // Plane
     plane_pipeline: wgpu::RenderPipeline,
     plane_vertex_buffer: wgpu::Buffer,
@@ -211,7 +356,9 @@ impl<'a> State<'a> {
         let size = window.inner_size();
 
         let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window).expect("Failed to create surface");
+        let surface = instance
+            .create_surface(window)
+            .expect("Failed to create surface");
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -240,10 +387,10 @@ impl<'a> State<'a> {
             .get_default_config(&adapter, size.width, size.height)
             .expect("Surface unsupported by adapter");
 
-        if !config.format.is_srgb() {
-            if let Some(fmt) = caps.formats.iter().copied().find(|f| f.is_srgb()) {
-                config.format = fmt;
-            }
+        if !config.format.is_srgb()
+            && let Some(fmt) = caps.formats.iter().copied().find(|f| f.is_srgb())
+        {
+            config.format = fmt;
         }
 
         surface.configure(&device, &config);
@@ -318,6 +465,53 @@ impl<'a> State<'a> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        // Create cube instances (positions, colors, scales, and rotation speeds)
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let cube_instances: Vec<InstanceCPU> = (0..500)
+            .map(|_| {
+                let scale = rng.gen_range(0.25..4.0);
+                InstanceCPU {
+                    pos: glam::Vec3::new(
+                        rng.gen_range(-50.0f32..50.0),
+                        0.0,
+                        rng.gen_range(-50.0f32..50.0),
+                    ),
+                    scale,
+                    color: [
+                        rng.gen_range(0.3..1.0),
+                        rng.gen_range(0.3..1.0),
+                        rng.gen_range(0.3..1.0),
+                    ],
+                    rot_speed: glam::Vec3::new(
+                        rng.gen_range(0.2..2.0),
+                        rng.gen_range(0.2..2.0),
+                        rng.gen_range(0.2..2.0),
+                    ),
+                }
+            })
+            .collect();
+        // Initialize GPU instance buffer with time=0 transforms
+        let initial_raw: Vec<InstanceRaw> = cube_instances
+            .iter()
+            .map(|c| {
+                let y0 = -0.5 + 0.5 * c.scale; // identity rotation -> L1(row_y)=1
+                let model = glam::Mat4::from_translation(glam::Vec3::new(c.pos.x, y0, c.pos.z))
+                    * glam::Mat4::from_scale(glam::Vec3::splat(c.scale));
+                InstanceRaw {
+                    model: model.to_cols_array_2d(),
+                    color: c.color,
+                    _pad: 0.0,
+                }
+            })
+            .collect();
+        let cube_instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cube Instance Buffer"),
+            contents: bytemuck::cast_slice(&initial_raw),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let cube_instance_count = initial_raw.len() as u32;
         let uniform_buffer_plane = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Uniform Buffer (Plane)"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -374,19 +568,20 @@ impl<'a> State<'a> {
         });
 
         // Sky uniform + layout
-        let sky_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-            label: Some("sky_bind_group_layout"),
-        });
+        let sky_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+                label: Some("sky_bind_group_layout"),
+            });
         let sky_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Sky Uniform Buffer"),
             // Allocate with padding to satisfy WGSL/std140-like layout expectations
@@ -396,7 +591,10 @@ impl<'a> State<'a> {
         });
         let sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout: &sky_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: sky_uniform_buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: sky_uniform_buffer.as_entire_binding(),
+            }],
             label: Some("sky_bind_group"),
         });
 
@@ -449,7 +647,8 @@ impl<'a> State<'a> {
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: "vs_cube",
-                buffers: &[CubeVertex::desc()],
+                // Vertex buffer 0: mesh vertices, 1: per-instance data
+                buffers: &[CubeVertex::desc(), InstanceRaw::desc()],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -595,6 +794,9 @@ impl<'a> State<'a> {
             cube_index_buffer,
             uniform_buffer_cube,
             uniform_bind_group_cube,
+            cube_instance_buffer,
+            cube_instance_count,
+            cube_instances,
             // Plane
             plane_pipeline,
             plane_vertex_buffer,
@@ -649,68 +851,94 @@ impl<'a> State<'a> {
         }
     }
 
-    fn update(&mut self) {
-        let elapsed = self.start_time.elapsed().as_secs_f32();
-        let angle = elapsed * std::f32::consts::TAU; // Full rotation per second
-
-        let model = glam::Mat4::from_rotation_y(angle);
-        let aspect = self.config.width as f32 / self.config.height as f32;
-        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect.max(0.001), 0.1, 10.0);
-        let view = glam::Mat4::look_at_rh(
-            glam::Vec3::new(0.0, 0.0, 2.0), // camera position
-            glam::Vec3::ZERO,               // target
-            glam::Vec3::Y,                  // up
-        );
-        let mvp = OPENGL_TO_WGPU_MATRIX * proj * view * model;
-
-        let uniforms = Uniforms {
-            transform: mvp.to_cols_array_2d(),
-        };
-
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
-    }
-
     fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
         // Compute per-object transforms and upload
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let angle = elapsed * std::f32::consts::TAU; // 1 rps
         let aspect = self.config.width as f32 / self.config.height as f32;
-        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect.max(0.001), 0.1, 1000.0);
+        let proj =
+            glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect.max(0.001), 0.1, 1000.0);
         let forward = glam::Vec3::new(self.camera_yaw.sin(), 0.0, self.camera_yaw.cos());
-        let view = glam::Mat4::look_at_rh(
-            self.camera_pos,
-            self.camera_pos + forward,
-            glam::Vec3::Y,
-        );
+        let view =
+            glam::Mat4::look_at_rh(self.camera_pos, self.camera_pos + forward, glam::Vec3::Y);
 
         // Triangle on the left
         let tri_model = glam::Mat4::from_translation(glam::Vec3::new(-0.8, 0.2, 0.0))
             * glam::Mat4::from_rotation_y(angle);
         let tri_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * tri_model;
-        let tri_uniforms = Uniforms { transform: tri_mvp.to_cols_array_2d() };
-        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[tri_uniforms]));
+        let tri_uniforms = Uniforms {
+            transform: tri_mvp.to_cols_array_2d(),
+        };
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[tri_uniforms]),
+        );
 
-        // Cube on the right
-        let cube_model = glam::Mat4::from_translation(glam::Vec3::new(0.8, 0.5, 0.0))
-            * glam::Mat4::from_rotation_x(angle * 0.6)
-            * glam::Mat4::from_rotation_y(angle * 0.9);
-        let cube_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * cube_model;
-        let cube_uniforms = Uniforms { transform: cube_mvp.to_cols_array_2d() };
+        // Cubes (instanced): use View-Projection only; per-instance model is in instance buffer
+        let vp = OPENGL_TO_WGPU_MATRIX * proj * view;
+        let cube_uniforms = Uniforms {
+            transform: vp.to_cols_array_2d(),
+        };
+        self.queue.write_buffer(
+            &self.uniform_buffer_cube,
+            0,
+            bytemuck::cast_slice(&[cube_uniforms]),
+        );
+
+        // Update per-instance model matrices for rotation and scale
+        let raws: Vec<InstanceRaw> = self
+            .cube_instances
+            .iter()
+            .map(|c| {
+                let angles = c.rot_speed * elapsed;
+                // Build rotation (XYZ Euler)
+                let rot3 =
+                    glam::Mat3::from_euler(glam::EulerRot::XYZ, angles.x, angles.y, angles.z);
+                // L1 norm of second row -> vertical half-extent multiplier
+                let l1 = rot3.x_axis.y.abs() + rot3.y_axis.y.abs() + rot3.z_axis.y.abs();
+                let y = -0.5 + 0.5 * c.scale * l1;
+                let rot4 = glam::Mat4::from_cols(
+                    rot3.x_axis.extend(0.0),
+                    rot3.y_axis.extend(0.0),
+                    rot3.z_axis.extend(0.0),
+                    glam::Vec4::new(0.0, 0.0, 0.0, 1.0),
+                );
+                let model = glam::Mat4::from_translation(glam::Vec3::new(c.pos.x, y, c.pos.z))
+                    * rot4
+                    * glam::Mat4::from_scale(glam::Vec3::splat(c.scale));
+                InstanceRaw {
+                    model: model.to_cols_array_2d(),
+                    color: c.color,
+                    _pad: 0.0,
+                }
+            })
+            .collect();
         self.queue
-            .write_buffer(&self.uniform_buffer_cube, 0, bytemuck::cast_slice(&[cube_uniforms]));
+            .write_buffer(&self.cube_instance_buffer, 0, bytemuck::cast_slice(&raws));
 
         // Plane (ground)
         let plane_model = glam::Mat4::IDENTITY;
         let plane_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * plane_model;
-        let plane_uniforms = Uniforms { transform: plane_mvp.to_cols_array_2d() };
-        self.queue
-            .write_buffer(&self.uniform_buffer_plane, 0, bytemuck::cast_slice(&[plane_uniforms]));
+        let plane_uniforms = Uniforms {
+            transform: plane_mvp.to_cols_array_2d(),
+        };
+        self.queue.write_buffer(
+            &self.uniform_buffer_plane,
+            0,
+            bytemuck::cast_slice(&[plane_uniforms]),
+        );
 
         // Sky params (yaw)
-        let sky_params = SkyParams { yaw: self.camera_yaw, _pad: [0.0; 3] };
-        self.queue
-            .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::cast_slice(&[sky_params]));
+        let sky_params = SkyParams {
+            yaw: self.camera_yaw,
+            _pad: [0.0; 3],
+        };
+        self.queue.write_buffer(
+            &self.sky_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[sky_params]),
+        );
 
         let frame = self.surface.get_current_texture()?;
         let view = frame
@@ -758,12 +986,13 @@ impl<'a> State<'a> {
             rpass.set_index_buffer(self.plane_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             rpass.draw_indexed(0..PLANE_INDICES.len() as u32, 0, 0..1);
 
-            // Cube
+            // Cubes (instanced)
             rpass.set_pipeline(&self.cube_pipeline);
             rpass.set_bind_group(0, &self.uniform_bind_group_cube, &[]);
             rpass.set_vertex_buffer(0, self.cube_vertex_buffer.slice(..));
+            rpass.set_vertex_buffer(1, self.cube_instance_buffer.slice(..));
             rpass.set_index_buffer(self.cube_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            rpass.draw_indexed(0..CUBE_INDICES.len() as u32, 0, 0..1);
+            rpass.draw_indexed(0..CUBE_INDICES.len() as u32, 0, 0..self.cube_instance_count);
 
             // Triangle
             rpass.set_pipeline(&self.render_pipeline);
@@ -801,71 +1030,88 @@ async fn run() {
 
     let mut state = State::new(window_ref).await;
 
-    event_loop.run(move |event, target| {
+    let _ = event_loop.run(move |event, target| {
         match event {
-            Event::WindowEvent { window_id, event } if window_id == window_ref.id() => match event {
-                WindowEvent::Resized(size) => {
-                    state.resize(size);
-                    window_ref.request_redraw();
-                }
-                WindowEvent::MouseWheel { delta, .. } => {
-                    let amount = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y as f32 * 0.5,
-                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.005,
-                    };
-                    let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
-                    state.camera_pos += forward * amount;
-                }
-                WindowEvent::MouseInput { state: btn_state, button: MouseButton::Left, .. } => {
-                    state.rotating = btn_state == ElementState::Pressed;
-                }
-                WindowEvent::CursorMoved { position, .. } => {
-                    if state.rotating {
-                        let dx = position.x - state.last_cursor_x;
-                        let dy = position.y - state.last_cursor_y;
-                        state.camera_yaw += (dx as f32) * 0.005;
-                        let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
-                        state.camera_pos += forward * (-(dy as f32) * 0.01);
+            Event::WindowEvent { window_id, event } if window_id == window_ref.id() => {
+                match event {
+                    WindowEvent::Resized(size) => {
+                        state.resize(size);
+                        window_ref.request_redraw();
                     }
-                    state.last_cursor_x = position.x;
-                    state.last_cursor_y = position.y;
-                }
-                WindowEvent::KeyboardInput { event, .. } => {
-                    use winit::event::ElementState as ES;
-                    use winit::keyboard::{KeyCode, PhysicalKey};
-                    match (event.state, event.physical_key) {
-                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowLeft)) => {
-                            state.camera_yaw -= 0.05;
-                        }
-                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowRight)) => {
-                            state.camera_yaw += 0.05;
-                        }
-                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowUp)) => {
-                            let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
-                            state.camera_pos += forward * 0.1;
-                        }
-                        (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowDown)) => {
-                            let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
-                            state.camera_pos -= forward * 0.1;
-                        }
-                        _ => {}
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        let amount = match delta {
+                            MouseScrollDelta::LineDelta(_, y) => y * 0.5,
+                            MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.005,
+                        };
+                        let forward =
+                            glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
+                        state.camera_pos += forward * amount;
                     }
-                    // Ensure a redraw after handling keyboard input
-                    window_ref.request_redraw();
-                }
-                WindowEvent::RedrawRequested => {
-                    match state.render() {
+                    WindowEvent::MouseInput {
+                        state: btn_state,
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        state.rotating = btn_state == ElementState::Pressed;
+                    }
+                    WindowEvent::CursorMoved { position, .. } => {
+                        if state.rotating {
+                            let dx = position.x - state.last_cursor_x;
+                            let dy = position.y - state.last_cursor_y;
+                            state.camera_yaw += (dx as f32) * 0.005;
+                            let forward = glam::Vec3::new(
+                                state.camera_yaw.sin(),
+                                0.0,
+                                state.camera_yaw.cos(),
+                            );
+                            state.camera_pos += forward * (-(dy as f32) * 0.01);
+                        }
+                        state.last_cursor_x = position.x;
+                        state.last_cursor_y = position.y;
+                    }
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        use winit::event::ElementState as ES;
+                        use winit::keyboard::{KeyCode, PhysicalKey};
+                        match (event.state, event.physical_key) {
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowLeft)) => {
+                                state.camera_yaw -= 0.05;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowRight)) => {
+                                state.camera_yaw += 0.05;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowUp)) => {
+                                let forward = glam::Vec3::new(
+                                    state.camera_yaw.sin(),
+                                    0.0,
+                                    state.camera_yaw.cos(),
+                                );
+                                state.camera_pos += forward * 0.1;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowDown)) => {
+                                let forward = glam::Vec3::new(
+                                    state.camera_yaw.sin(),
+                                    0.0,
+                                    state.camera_yaw.cos(),
+                                );
+                                state.camera_pos -= forward * 0.1;
+                            }
+                            _ => {}
+                        }
+                        // Ensure a redraw after handling keyboard input
+                        window_ref.request_redraw();
+                    }
+                    WindowEvent::RedrawRequested => match state.render() {
                         Ok(_) => {}
                         Err(wgpu::SurfaceError::Lost) => state.resize(state.size),
                         Err(wgpu::SurfaceError::OutOfMemory) => target.exit(),
                         Err(e) => log::warn!("render error: {:?}", e),
+                    },
+                    WindowEvent::CloseRequested => {
+                        target.exit();
                     }
+                    _ => {}
                 }
-                WindowEvent::CloseRequested => {
-                    target.exit();
-                }
-                _ => {}
-            },
+            }
             Event::AboutToWait => {
                 window_ref.request_redraw();
             }
