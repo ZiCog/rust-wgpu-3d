@@ -7,6 +7,12 @@ use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEve
 use winit::event_loop::EventLoop;
 use winit::window::WindowBuilder;
 
+// Text rendering (HUD)
+use glyphon::{
+    Attrs, Buffer, Color, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas,
+    TextBounds, TextRenderer,
+};
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -376,6 +382,17 @@ struct State<'a> {
     rotating: bool,
 
     start_time: Instant,
+
+    // HUD / text rendering
+    hud_show: bool,
+    fps: f32,
+    frame_count: u32,
+    last_fps_instant: Instant,
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    text_atlas: TextAtlas,
+    text_renderer: TextRenderer,
+    text_buffer: Buffer,
 }
 
 impl<'a> State<'a> {
@@ -1067,6 +1084,14 @@ impl<'a> State<'a> {
             multiview: None,
         });
 
+        // HUD text: setup glyphon
+        let mut font_system = FontSystem::new();
+        let swash_cache = SwashCache::new();
+        let mut text_atlas = TextAtlas::new(&device, &queue, config.format);
+        let text_renderer = TextRenderer::new(&mut text_atlas, &device, wgpu::MultisampleState::default(), None);
+        let mut text_buffer = Buffer::new(&mut font_system, Metrics::new(16.0, 18.0));
+        text_buffer.set_size(&mut font_system, config.width as f32, config.height as f32);
+
         Self {
             size,
             surface,
@@ -1131,6 +1156,17 @@ impl<'a> State<'a> {
             rotating: false,
 
             start_time: Instant::now(),
+
+            // HUD
+            hud_show: true,
+            fps: 0.0,
+            frame_count: 0,
+            last_fps_instant: Instant::now(),
+            font_system,
+            swash_cache,
+            text_atlas,
+            text_renderer,
+            text_buffer,
         }
     }
 
@@ -1140,6 +1176,10 @@ impl<'a> State<'a> {
             self.config.width = new_size.width;
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
+
+            // HUD buffer size
+            self.text_buffer
+                .set_size(&mut self.font_system, self.config.width as f32, self.config.height as f32);
 
             // Recreate depth resources
             self.depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1265,6 +1305,26 @@ impl<'a> State<'a> {
             bytemuck::cast_slice(&[sky_params]),
         );
 
+        // FPS calc
+        self.frame_count += 1;
+        let now = Instant::now();
+        let dt = now - self.last_fps_instant;
+        if dt.as_secs_f32() >= 1.0 {
+            self.fps = self.frame_count as f32 / dt.as_secs_f32();
+            self.frame_count = 0;
+            self.last_fps_instant = now;
+        }
+
+        // HUD: update text
+        if self.hud_show {
+            let info = format!(
+                "FPS: {:.1}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- Space: toggle HUD",
+                self.fps
+            );
+            self.text_buffer
+                .set_text(&mut self.font_system, &info, Attrs::new(), Shaping::Advanced);
+        }
+
         let frame = self.surface.get_current_texture()?;
         let view = frame
             .texture
@@ -1357,6 +1417,51 @@ impl<'a> State<'a> {
             rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             rpass.draw(0..3, 0..1);
+
+        }
+
+        // HUD text overlay in a separate pass without depth
+        if self.hud_show {
+            let _ = self.text_renderer.prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.text_atlas,
+                Resolution {
+                    width: self.config.width,
+                    height: self.config.height,
+                },
+                std::iter::once(TextArea {
+                    buffer: &self.text_buffer,
+                    left: 12.0,
+                    top: 12.0,
+                    scale: 1.0,
+                    bounds: TextBounds {
+                        left: 0,
+                        top: 0,
+                        right: self.config.width as i32,
+                        bottom: self.config.height as i32,
+                    },
+                    default_color: Color::rgb(255, 255, 255),
+                }),
+                &mut self.swash_cache,
+            );
+
+            let mut hud_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("HUD Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+            });
+            let _ = self.text_renderer.render(&self.text_atlas, &mut hud_pass);
         }
 
         self.queue.submit(iter::once(encoder.finish()));
@@ -1431,6 +1536,9 @@ async fn run() {
                         use winit::event::ElementState as ES;
                         use winit::keyboard::{KeyCode, PhysicalKey};
                         match (event.state, event.physical_key) {
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::Space)) => {
+                                state.hud_show = !state.hud_show;
+                            }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowLeft)) => {
                                 state.camera_yaw -= 0.05;
                             }
