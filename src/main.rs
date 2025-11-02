@@ -326,6 +326,21 @@ struct State<'a> {
     cube_instance_buffer: wgpu::Buffer,
     cube_instance_count: u32,
     cube_instances: Vec<InstanceCPU>,
+    // Axes (cylinder + cone meshes, instanced for X/Y/Z)
+    axis_pipeline: wgpu::RenderPipeline,
+    axis_cyl_vertex_buffer: wgpu::Buffer,
+    axis_cyl_index_buffer: wgpu::Buffer,
+    axis_cone_vertex_buffer: wgpu::Buffer,
+    axis_cone_index_buffer: wgpu::Buffer,
+    axis_cyl_instance_buffer: wgpu::Buffer,
+    axis_cone_instance_buffer: wgpu::Buffer,
+    axis_cyl_index_count: u32,
+    axis_cone_index_count: u32,
+    axis_cyl_instance_count: u32,
+    axis_cone_instance_count: u32,
+    axis_uniform_buffer: wgpu::Buffer,
+    axis_bind_group: wgpu::BindGroup,
+    world_scale: f32,
     // Plane
     plane_pipeline: wgpu::RenderPipeline,
     plane_vertex_buffer: wgpu::Buffer,
@@ -512,6 +527,172 @@ impl<'a> State<'a> {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
         let cube_instance_count = initial_raw.len() as u32;
+
+        // Axis meshes: 8-sided cylinder and cone oriented along +X
+        let sides = 8u32;
+        let two_pi = std::f32::consts::TAU;
+        // Cylinder: rings at x=0 and x=1
+        let mut cyl_vertices: Vec<CubeVertex> = Vec::with_capacity((sides * 2) as usize);
+        for i in 0..sides {
+            let a = two_pi * (i as f32) / (sides as f32);
+            let y = a.cos();
+            let z = a.sin();
+            let u = i as f32 / sides as f32;
+            cyl_vertices.push(CubeVertex {
+                position: [0.0, y, z],
+                uv: [u, 0.0],
+            });
+            cyl_vertices.push(CubeVertex {
+                position: [1.0, y, z],
+                uv: [u, 1.0],
+            });
+        }
+        let mut cyl_indices: Vec<u16> = Vec::with_capacity((sides * 6) as usize);
+        for i in 0..sides {
+            let i0 = (i * 2) as u16;
+            let i1 = ((i * 2 + 2) % (sides * 2)) as u16;
+            let j0 = (i * 2 + 1) as u16;
+            let j1 = ((i * 2 + 3) % (sides * 2)) as u16;
+            cyl_indices.extend_from_slice(&[i0, j0, j1, i0, j1, i1]);
+        }
+        let axis_cyl_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Axis Cylinder Vertex Buffer"),
+            contents: bytemuck::cast_slice(&cyl_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let axis_cyl_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Axis Cylinder Index Buffer"),
+            contents: bytemuck::cast_slice(&cyl_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let axis_cyl_index_count = cyl_indices.len() as u32;
+
+        // Cone: base ring at x=0, apex at x=1
+        let mut cone_vertices: Vec<CubeVertex> = Vec::with_capacity((sides + 1) as usize);
+        for i in 0..sides {
+            let a = two_pi * (i as f32) / (sides as f32);
+            let y = a.cos();
+            let z = a.sin();
+            let u = i as f32 / sides as f32;
+            cone_vertices.push(CubeVertex {
+                position: [0.0, y, z],
+                uv: [u, 0.0],
+            });
+        }
+        let apex_index = cone_vertices.len() as u16;
+        cone_vertices.push(CubeVertex {
+            position: [1.0, 0.0, 0.0],
+            uv: [0.5, 1.0],
+        });
+        let mut cone_indices: Vec<u16> = Vec::with_capacity((sides * 3) as usize);
+        for i in 0..sides {
+            let i0 = i as u16;
+            let i1 = ((i + 1) % sides) as u16;
+            cone_indices.extend_from_slice(&[i0, i1, apex_index]);
+        }
+        let axis_cone_vertex_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Axis Cone Vertex Buffer"),
+                contents: bytemuck::cast_slice(&cone_vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let axis_cone_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Axis Cone Index Buffer"),
+            contents: bytemuck::cast_slice(&cone_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let axis_cone_index_count = cone_indices.len() as u32;
+
+        // Axis instance transforms
+        let shaft_len = 3.0f32;
+        let head_len = 0.7f32;
+        let shaft_r = 0.06f32;
+        let head_r = 0.2f32;
+        let world_scale = 1.0f32 / (shaft_len + head_len);
+        let s_m = glam::Mat4::from_scale(glam::Vec3::splat(world_scale));
+        let rot_y = glam::Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let rot_z = glam::Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2);
+
+        let axis_cyl_instances = vec![
+            // X (red)
+            InstanceRaw {
+                model: (s_m
+                    * (glam::Mat4::from_translation(glam::Vec3::ZERO)
+                        * glam::Mat4::IDENTITY
+                        * glam::Mat4::from_scale(glam::Vec3::new(shaft_len, shaft_r, shaft_r))))
+                .to_cols_array_2d(),
+                color: [1.0, 0.0, 0.0],
+                _pad: 0.0,
+            },
+            // Y (green)
+            InstanceRaw {
+                model: (s_m
+                    * (glam::Mat4::from_translation(glam::Vec3::ZERO)
+                        * rot_y
+                        * glam::Mat4::from_scale(glam::Vec3::new(shaft_len, shaft_r, shaft_r))))
+                .to_cols_array_2d(),
+                color: [0.0, 1.0, 0.0],
+                _pad: 0.0,
+            },
+            // Z (blue)
+            InstanceRaw {
+                model: (s_m
+                    * (glam::Mat4::from_translation(glam::Vec3::ZERO)
+                        * rot_z
+                        * glam::Mat4::from_scale(glam::Vec3::new(shaft_len, shaft_r, shaft_r))))
+                .to_cols_array_2d(),
+                color: [0.0, 0.0, 1.0],
+                _pad: 0.0,
+            },
+        ];
+        let axis_cyl_instance_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Axis Cylinder Instance Buffer"),
+                contents: bytemuck::cast_slice(&axis_cyl_instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let axis_cyl_instance_count = axis_cyl_instances.len() as u32;
+
+        let axis_cone_instances = vec![
+            // X (red)
+            InstanceRaw {
+                model: (s_m
+                    * (glam::Mat4::from_translation(glam::Vec3::new(shaft_len, 0.0, 0.0))
+                        * glam::Mat4::IDENTITY
+                        * glam::Mat4::from_scale(glam::Vec3::new(head_len, head_r, head_r))))
+                .to_cols_array_2d(),
+                color: [1.0, 0.0, 0.0],
+                _pad: 0.0,
+            },
+            // Y (green)
+            InstanceRaw {
+                model: (s_m
+                    * (glam::Mat4::from_translation(glam::Vec3::new(0.0, shaft_len, 0.0))
+                        * rot_y
+                        * glam::Mat4::from_scale(glam::Vec3::new(head_len, head_r, head_r))))
+                .to_cols_array_2d(),
+                color: [0.0, 1.0, 0.0],
+                _pad: 0.0,
+            },
+            // Z (blue)
+            InstanceRaw {
+                model: (s_m
+                    * (glam::Mat4::from_translation(glam::Vec3::new(0.0, 0.0, shaft_len))
+                        * rot_z
+                        * glam::Mat4::from_scale(glam::Vec3::new(head_len, head_r, head_r))))
+                .to_cols_array_2d(),
+                color: [0.0, 0.0, 1.0],
+                _pad: 0.0,
+            },
+        ];
+        let axis_cone_instance_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Axis Cone Instance Buffer"),
+                contents: bytemuck::cast_slice(&axis_cone_instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let axis_cone_instance_count = axis_cone_instances.len() as u32;
+
         let uniform_buffer_plane = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Uniform Buffer (Plane)"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -558,6 +739,22 @@ impl<'a> State<'a> {
                 resource: uniform_buffer_plane.as_entire_binding(),
             }],
             label: Some("uniform_bind_group_plane"),
+        });
+
+        // Axis uniform (unscaled VP)
+        let axis_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Axis Uniform Buffer"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let axis_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: axis_uniform_buffer.as_entire_binding(),
+            }],
+            label: Some("axis_bind_group"),
         });
 
         // Pipeline layout
@@ -653,6 +850,48 @@ impl<'a> State<'a> {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: "fs_cube",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+        });
+
+        // Axes pipeline (solid color instanced cubes)
+        let axis_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Axis Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_cube",
+                buffers: &[CubeVertex::desc(), InstanceRaw::desc()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_solid",
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -797,6 +1036,21 @@ impl<'a> State<'a> {
             cube_instance_buffer,
             cube_instance_count,
             cube_instances,
+            // Axes
+            axis_pipeline,
+            axis_cyl_vertex_buffer,
+            axis_cyl_index_buffer,
+            axis_cone_vertex_buffer,
+            axis_cone_index_buffer,
+            axis_cyl_instance_buffer,
+            axis_cone_instance_buffer,
+            axis_cyl_index_count,
+            axis_cone_index_count,
+            axis_cyl_instance_count,
+            axis_cone_instance_count,
+            axis_uniform_buffer,
+            axis_bind_group,
+            world_scale,
             // Plane
             plane_pipeline,
             plane_vertex_buffer,
@@ -814,7 +1068,7 @@ impl<'a> State<'a> {
 
             // Camera
             camera_yaw: 0.0,
-            camera_pos: glam::Vec3::new(0.0, 0.6, 2.5),
+            camera_pos: glam::Vec3::new(0.0, 0.6, -2.5),
             last_cursor_x: 0.0,
             last_cursor_y: 0.0,
             rotating: false,
@@ -862,10 +1116,11 @@ impl<'a> State<'a> {
         let view =
             glam::Mat4::look_at_rh(self.camera_pos, self.camera_pos + forward, glam::Vec3::Y);
 
-        // Triangle on the left
+        // Triangle on the left (apply world scale)
         let tri_model = glam::Mat4::from_translation(glam::Vec3::new(-0.8, 0.2, 0.0))
             * glam::Mat4::from_rotation_y(angle);
-        let tri_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * tri_model;
+        let s = glam::Mat4::from_scale(glam::Vec3::splat(self.world_scale));
+        let tri_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * s * tri_model;
         let tri_uniforms = Uniforms {
             transform: tri_mvp.to_cols_array_2d(),
         };
@@ -875,10 +1130,23 @@ impl<'a> State<'a> {
             bytemuck::cast_slice(&[tri_uniforms]),
         );
 
-        // Cubes (instanced): use View-Projection only; per-instance model is in instance buffer
-        let vp = OPENGL_TO_WGPU_MATRIX * proj * view;
+        // VP matrices
+        let vp_unscaled = OPENGL_TO_WGPU_MATRIX * proj * view;
+        let vp_scaled = vp_unscaled * s;
+
+        // Axes VP (unscaled)
+        let axis_uniforms = Uniforms {
+            transform: vp_unscaled.to_cols_array_2d(),
+        };
+        self.queue.write_buffer(
+            &self.axis_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[axis_uniforms]),
+        );
+
+        // Cubes (instanced): use scaled VP; per-instance model is in instance buffer
         let cube_uniforms = Uniforms {
-            transform: vp.to_cols_array_2d(),
+            transform: vp_scaled.to_cols_array_2d(),
         };
         self.queue.write_buffer(
             &self.uniform_buffer_cube,
@@ -917,9 +1185,9 @@ impl<'a> State<'a> {
         self.queue
             .write_buffer(&self.cube_instance_buffer, 0, bytemuck::cast_slice(&raws));
 
-        // Plane (ground)
+        // Plane (ground) - apply world scale
         let plane_model = glam::Mat4::IDENTITY;
-        let plane_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * plane_model;
+        let plane_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * s * plane_model;
         let plane_uniforms = Uniforms {
             transform: plane_mvp.to_cols_array_2d(),
         };
@@ -985,6 +1253,35 @@ impl<'a> State<'a> {
             rpass.set_vertex_buffer(0, self.plane_vertex_buffer.slice(..));
             rpass.set_index_buffer(self.plane_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             rpass.draw_indexed(0..PLANE_INDICES.len() as u32, 0, 0..1);
+
+            // Axes: cylinders (shafts)
+            rpass.set_pipeline(&self.axis_pipeline);
+            rpass.set_bind_group(0, &self.axis_bind_group, &[]); // unscaled VP
+            rpass.set_vertex_buffer(0, self.axis_cyl_vertex_buffer.slice(..));
+            rpass.set_vertex_buffer(1, self.axis_cyl_instance_buffer.slice(..));
+            rpass.set_index_buffer(
+                self.axis_cyl_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint16,
+            );
+            rpass.draw_indexed(
+                0..self.axis_cyl_index_count,
+                0,
+                0..self.axis_cyl_instance_count,
+            );
+
+            // Axes: cones (heads)
+            rpass.set_bind_group(0, &self.axis_bind_group, &[]);
+            rpass.set_vertex_buffer(0, self.axis_cone_vertex_buffer.slice(..));
+            rpass.set_vertex_buffer(1, self.axis_cone_instance_buffer.slice(..));
+            rpass.set_index_buffer(
+                self.axis_cone_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint16,
+            );
+            rpass.draw_indexed(
+                0..self.axis_cone_index_count,
+                0,
+                0..self.axis_cone_instance_count,
+            );
 
             // Cubes (instanced)
             rpass.set_pipeline(&self.cube_pipeline);

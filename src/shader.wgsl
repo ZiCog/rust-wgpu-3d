@@ -70,6 +70,12 @@ fn fs_cube(in: VsOutCube) -> @location(0) vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
+// Solid color fragment (uses per-instance color directly), for axes
+@fragment
+fn fs_solid(in: VsOutCube) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+
 // Plane pipeline (checkerboard from local xz)
 struct VsInPlane {
     @location(0) position: vec3<f32>,
