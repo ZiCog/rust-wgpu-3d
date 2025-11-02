@@ -1,10 +1,167 @@
 use std::iter;
+use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
-use winit::event::{Event, WindowEvent};
+use winit::event::{Event, WindowEvent, MouseScrollDelta, ElementState, MouseButton};
 use winit::event_loop::EventLoop;
 use winit::window::WindowBuilder;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Vertex {
+    position: [f32; 3],
+    color: [f32; 3],
+}
+
+impl Vertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct CubeVertex {
+    position: [f32; 3],
+    uv: [f32; 2],
+}
+
+impl CubeVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CubeVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct PlaneVertex {
+    position: [f32; 3],
+}
+
+impl PlaneVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<PlaneVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            }],
+        }
+    }
+}
+
+const VERTICES: &[Vertex] = &[
+    Vertex { position: [0.0, 0.5, 0.0], color: [1.0, 0.0, 0.0] },   // Top - Red
+    Vertex { position: [-0.5, -0.5, 0.0], color: [0.0, 1.0, 0.0] }, // Bottom-left - Green
+    Vertex { position: [0.5, -0.5, 0.0], color: [0.0, 0.0, 1.0] },  // Bottom-right - Blue
+];
+
+const CUBE_VERTICES: &[CubeVertex] = &[
+    // Front (+Z)
+    CubeVertex { position: [-0.5, -0.5,  0.5], uv: [0.0, 0.0] },
+    CubeVertex { position: [ 0.5, -0.5,  0.5], uv: [1.0, 0.0] },
+    CubeVertex { position: [ 0.5,  0.5,  0.5], uv: [1.0, 1.0] },
+    CubeVertex { position: [-0.5,  0.5,  0.5], uv: [0.0, 1.0] },
+    // Back (-Z)
+    CubeVertex { position: [ 0.5, -0.5, -0.5], uv: [0.0, 0.0] },
+    CubeVertex { position: [-0.5, -0.5, -0.5], uv: [1.0, 0.0] },
+    CubeVertex { position: [-0.5,  0.5, -0.5], uv: [1.0, 1.0] },
+    CubeVertex { position: [ 0.5,  0.5, -0.5], uv: [0.0, 1.0] },
+    // Left (-X)
+    CubeVertex { position: [-0.5, -0.5, -0.5], uv: [0.0, 0.0] },
+    CubeVertex { position: [-0.5, -0.5,  0.5], uv: [1.0, 0.0] },
+    CubeVertex { position: [-0.5,  0.5,  0.5], uv: [1.0, 1.0] },
+    CubeVertex { position: [-0.5,  0.5, -0.5], uv: [0.0, 1.0] },
+    // Right (+X)
+    CubeVertex { position: [ 0.5, -0.5,  0.5], uv: [0.0, 0.0] },
+    CubeVertex { position: [ 0.5, -0.5, -0.5], uv: [1.0, 0.0] },
+    CubeVertex { position: [ 0.5,  0.5, -0.5], uv: [1.0, 1.0] },
+    CubeVertex { position: [ 0.5,  0.5,  0.5], uv: [0.0, 1.0] },
+    // Top (+Y)
+    CubeVertex { position: [-0.5,  0.5,  0.5], uv: [0.0, 0.0] },
+    CubeVertex { position: [ 0.5,  0.5,  0.5], uv: [1.0, 0.0] },
+    CubeVertex { position: [ 0.5,  0.5, -0.5], uv: [1.0, 1.0] },
+    CubeVertex { position: [-0.5,  0.5, -0.5], uv: [0.0, 1.0] },
+    // Bottom (-Y)
+    CubeVertex { position: [-0.5, -0.5, -0.5], uv: [0.0, 0.0] },
+    CubeVertex { position: [ 0.5, -0.5, -0.5], uv: [1.0, 0.0] },
+    CubeVertex { position: [ 0.5, -0.5,  0.5], uv: [1.0, 1.0] },
+    CubeVertex { position: [-0.5, -0.5,  0.5], uv: [0.0, 1.0] },
+];
+
+const CUBE_INDICES: &[u16] = &[
+    0, 1, 2, 0, 2, 3,       // front
+    4, 5, 6, 4, 6, 7,       // back
+    8, 9,10, 8,10,11,       // left
+   12,13,14,12,14,15,       // right
+   16,17,18,16,18,19,       // top
+   20,21,22,20,22,23,       // bottom
+];
+
+const PLANE_VERTICES: &[PlaneVertex] = &[
+    PlaneVertex { position: [-100.0, -0.5, -100.0] },
+    PlaneVertex { position: [ 100.0, -0.5, -100.0] },
+    PlaneVertex { position: [ 100.0, -0.5,  100.0] },
+    PlaneVertex { position: [-100.0, -0.5,  100.0] },
+];
+
+const PLANE_INDICES: &[u16] = &[
+    0, 1, 2, 0, 2, 3,
+];
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    transform: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct SkyParams {
+    yaw: f32,
+    _pad: [f32; 3],
+}
+
+// Convert OpenGL's clip space (z: -1..1) to WebGPU's (z: 0..1)
+const OPENGL_TO_WGPU_MATRIX: glam::Mat4 = glam::Mat4::from_cols_array_2d(&[
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.5, 0.0],
+    [0.0, 0.0, 0.5, 1.0],
+]);
 
 struct State<'a> {
     size: PhysicalSize<u32>,
@@ -13,6 +170,40 @@ struct State<'a> {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     clear_color: wgpu::Color,
+    // Triangle
+    render_pipeline: wgpu::RenderPipeline,
+    vertex_buffer: wgpu::Buffer,
+    uniform_buffer: wgpu::Buffer,
+    uniform_bind_group: wgpu::BindGroup,
+    // Cube
+    cube_pipeline: wgpu::RenderPipeline,
+    cube_vertex_buffer: wgpu::Buffer,
+    cube_index_buffer: wgpu::Buffer,
+    uniform_buffer_cube: wgpu::Buffer,
+    uniform_bind_group_cube: wgpu::BindGroup,
+    // Plane
+    plane_pipeline: wgpu::RenderPipeline,
+    plane_vertex_buffer: wgpu::Buffer,
+    plane_index_buffer: wgpu::Buffer,
+    uniform_buffer_plane: wgpu::Buffer,
+    uniform_bind_group_plane: wgpu::BindGroup,
+    // Sky
+    sky_pipeline: wgpu::RenderPipeline,
+    sky_uniform_buffer: wgpu::Buffer,
+    sky_bind_group: wgpu::BindGroup,
+    // Depth
+    depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    depth_format: wgpu::TextureFormat,
+
+    // Camera controls
+    camera_yaw: f32,
+    camera_pos: glam::Vec3,
+    last_cursor_x: f64,
+    last_cursor_y: f64,
+    rotating: bool,
+
+    start_time: Instant,
 }
 
 impl<'a> State<'a> {
@@ -57,6 +248,331 @@ impl<'a> State<'a> {
 
         surface.configure(&device, &config);
 
+        let depth_format = wgpu::TextureFormat::Depth32Float;
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Depth Texture"),
+            size: wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Main Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Sky Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("sky.wgsl").into()),
+        });
+
+        // Triangle vertex buffer
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Triangle Vertex Buffer"),
+            contents: bytemuck::cast_slice(VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        // Cube buffers
+        let cube_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cube Vertex Buffer"),
+            contents: bytemuck::cast_slice(CUBE_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let cube_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Cube Index Buffer"),
+            contents: bytemuck::cast_slice(CUBE_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        // Plane buffers
+        let plane_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Plane Vertex Buffer"),
+            contents: bytemuck::cast_slice(PLANE_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let plane_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Plane Index Buffer"),
+            contents: bytemuck::cast_slice(PLANE_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        // Uniform buffers and bind groups
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Uniform Buffer (Triangle)"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_buffer_cube = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Uniform Buffer (Cube)"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_buffer_plane = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Uniform Buffer (Plane)"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let uniform_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+                label: Some("uniform_bind_group_layout"),
+            });
+
+        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+            label: Some("uniform_bind_group_triangle"),
+        });
+
+        let uniform_bind_group_cube = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer_cube.as_entire_binding(),
+            }],
+            label: Some("uniform_bind_group_cube"),
+        });
+        let uniform_bind_group_plane = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer_plane.as_entire_binding(),
+            }],
+            label: Some("uniform_bind_group_plane"),
+        });
+
+        // Pipeline layout
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Pipeline Layout"),
+            bind_group_layouts: &[&uniform_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        // Sky uniform + layout
+        let sky_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+            label: Some("sky_bind_group_layout"),
+        });
+        let sky_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Sky Uniform Buffer"),
+            // Allocate with padding to satisfy WGSL/std140-like layout expectations
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &sky_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: sky_uniform_buffer.as_entire_binding() }],
+            label: Some("sky_bind_group"),
+        });
+
+        // Triangle pipeline
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Triangle Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_triangle",
+                buffers: &[Vertex::desc()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_triangle",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+        });
+
+        // Cube pipeline
+        let cube_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Cube Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_cube",
+                buffers: &[CubeVertex::desc()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_cube",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+        });
+
+        // Plane pipeline
+        let plane_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Plane Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_plane",
+                buffers: &[PlaneVertex::desc()],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_plane",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+        });
+
+        // Sky pipeline (full-screen triangle)
+        let sky_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Sky Pipeline Layout"),
+            bind_group_layouts: &[&sky_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Sky Pipeline"),
+            layout: Some(&sky_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_shader,
+                entry_point: "vs_sky",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_shader,
+                entry_point: "fs_sky",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+        });
+
         Self {
             size,
             surface,
@@ -69,6 +585,39 @@ impl<'a> State<'a> {
                 b: 0.3,
                 a: 1.0,
             },
+            render_pipeline,
+            vertex_buffer,
+            uniform_buffer,
+            uniform_bind_group,
+            // Cube
+            cube_pipeline,
+            cube_vertex_buffer,
+            cube_index_buffer,
+            uniform_buffer_cube,
+            uniform_bind_group_cube,
+            // Plane
+            plane_pipeline,
+            plane_vertex_buffer,
+            plane_index_buffer,
+            uniform_buffer_plane,
+            uniform_bind_group_plane,
+            // Sky
+            sky_pipeline,
+            sky_uniform_buffer,
+            sky_bind_group,
+            // Depth
+            depth_texture,
+            depth_view,
+            depth_format,
+
+            // Camera
+            camera_yaw: 0.0,
+            camera_pos: glam::Vec3::new(0.0, 0.6, 2.5),
+            last_cursor_x: 0.0,
+            last_cursor_y: 0.0,
+            rotating: false,
+
+            start_time: Instant::now(),
         }
     }
 
@@ -78,10 +627,91 @@ impl<'a> State<'a> {
             self.config.width = new_size.width;
             self.config.height = new_size.height;
             self.surface.configure(&self.device, &self.config);
+
+            // Recreate depth resources
+            self.depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Depth Texture"),
+                size: wgpu::Extent3d {
+                    width: self.config.width,
+                    height: self.config.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.depth_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            self.depth_view = self
+                .depth_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
         }
     }
 
+    fn update(&mut self) {
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        let angle = elapsed * std::f32::consts::TAU; // Full rotation per second
+
+        let model = glam::Mat4::from_rotation_y(angle);
+        let aspect = self.config.width as f32 / self.config.height as f32;
+        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect.max(0.001), 0.1, 10.0);
+        let view = glam::Mat4::look_at_rh(
+            glam::Vec3::new(0.0, 0.0, 2.0), // camera position
+            glam::Vec3::ZERO,               // target
+            glam::Vec3::Y,                  // up
+        );
+        let mvp = OPENGL_TO_WGPU_MATRIX * proj * view * model;
+
+        let uniforms = Uniforms {
+            transform: mvp.to_cols_array_2d(),
+        };
+
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+    }
+
     fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
+        // Compute per-object transforms and upload
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        let angle = elapsed * std::f32::consts::TAU; // 1 rps
+        let aspect = self.config.width as f32 / self.config.height as f32;
+        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect.max(0.001), 0.1, 1000.0);
+        let forward = glam::Vec3::new(self.camera_yaw.sin(), 0.0, self.camera_yaw.cos());
+        let view = glam::Mat4::look_at_rh(
+            self.camera_pos,
+            self.camera_pos + forward,
+            glam::Vec3::Y,
+        );
+
+        // Triangle on the left
+        let tri_model = glam::Mat4::from_translation(glam::Vec3::new(-0.8, 0.2, 0.0))
+            * glam::Mat4::from_rotation_y(angle);
+        let tri_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * tri_model;
+        let tri_uniforms = Uniforms { transform: tri_mvp.to_cols_array_2d() };
+        self.queue.write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[tri_uniforms]));
+
+        // Cube on the right
+        let cube_model = glam::Mat4::from_translation(glam::Vec3::new(0.8, 0.5, 0.0))
+            * glam::Mat4::from_rotation_x(angle * 0.6)
+            * glam::Mat4::from_rotation_y(angle * 0.9);
+        let cube_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * cube_model;
+        let cube_uniforms = Uniforms { transform: cube_mvp.to_cols_array_2d() };
+        self.queue
+            .write_buffer(&self.uniform_buffer_cube, 0, bytemuck::cast_slice(&[cube_uniforms]));
+
+        // Plane (ground)
+        let plane_model = glam::Mat4::IDENTITY;
+        let plane_mvp = OPENGL_TO_WGPU_MATRIX * proj * view * plane_model;
+        let plane_uniforms = Uniforms { transform: plane_mvp.to_cols_array_2d() };
+        self.queue
+            .write_buffer(&self.uniform_buffer_plane, 0, bytemuck::cast_slice(&[plane_uniforms]));
+
+        // Sky params (yaw)
+        let sky_params = SkyParams { yaw: self.camera_yaw, _pad: [0.0; 3] };
+        self.queue
+            .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::cast_slice(&[sky_params]));
+
         let frame = self.surface.get_current_texture()?;
         let view = frame
             .texture
@@ -94,7 +724,7 @@ impl<'a> State<'a> {
             });
 
         {
-            let _rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -104,10 +734,42 @@ impl<'a> State<'a> {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
+
+            // Sky (full-screen background)
+            rpass.set_pipeline(&self.sky_pipeline);
+            rpass.set_bind_group(0, &self.sky_bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+
+            // Plane (ground)
+            rpass.set_pipeline(&self.plane_pipeline);
+            rpass.set_bind_group(0, &self.uniform_bind_group_plane, &[]);
+            rpass.set_vertex_buffer(0, self.plane_vertex_buffer.slice(..));
+            rpass.set_index_buffer(self.plane_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            rpass.draw_indexed(0..PLANE_INDICES.len() as u32, 0, 0..1);
+
+            // Cube
+            rpass.set_pipeline(&self.cube_pipeline);
+            rpass.set_bind_group(0, &self.uniform_bind_group_cube, &[]);
+            rpass.set_vertex_buffer(0, self.cube_vertex_buffer.slice(..));
+            rpass.set_index_buffer(self.cube_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            rpass.draw_indexed(0..CUBE_INDICES.len() as u32, 0, 0..1);
+
+            // Triangle
+            rpass.set_pipeline(&self.render_pipeline);
+            rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            rpass.draw(0..3, 0..1);
         }
 
         self.queue.submit(iter::once(encoder.finish()));
@@ -145,6 +807,28 @@ async fn run() {
                 WindowEvent::Resized(size) => {
                     state.resize(size);
                     window_ref.request_redraw();
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let amount = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as f32 * 0.5,
+                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.005,
+                    };
+                    let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
+                    state.camera_pos += forward * amount;
+                }
+                WindowEvent::MouseInput { state: btn_state, button: MouseButton::Left, .. } => {
+                    state.rotating = btn_state == ElementState::Pressed;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if state.rotating {
+                        let dx = position.x - state.last_cursor_x;
+                        let dy = position.y - state.last_cursor_y;
+                        state.camera_yaw += (dx as f32) * 0.005;
+                        let forward = glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
+                        state.camera_pos += forward * (-(dy as f32) * 0.01);
+                    }
+                    state.last_cursor_x = position.x;
+                    state.last_cursor_y = position.y;
                 }
                 WindowEvent::RedrawRequested => {
                     match state.render() {
