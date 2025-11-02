@@ -9,8 +9,8 @@ use winit::window::WindowBuilder;
 
 // Text rendering (HUD)
 use glyphon::{
-    Attrs, Buffer, Color, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea, TextAtlas,
-    TextBounds, TextRenderer,
+    Attrs, Buffer, Color, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
+    TextAtlas, TextBounds, TextRenderer,
 };
 
 #[repr(C)]
@@ -347,12 +347,17 @@ struct State<'a> {
     axis_cyl_index_buffer: wgpu::Buffer,
     axis_cone_vertex_buffer: wgpu::Buffer,
     axis_cone_index_buffer: wgpu::Buffer,
+    axis_disk_vertex_buffer: wgpu::Buffer,
+    axis_disk_index_buffer: wgpu::Buffer,
     axis_cyl_instance_buffer: wgpu::Buffer,
     axis_cone_instance_buffer: wgpu::Buffer,
+    axis_disk_instance_buffer: wgpu::Buffer,
     axis_cyl_index_count: u32,
     axis_cone_index_count: u32,
+    axis_disk_index_count: u32,
     axis_cyl_instance_count: u32,
     axis_cone_instance_count: u32,
+    axis_disk_instance_count: u32,
     axis_uniform_buffer: wgpu::Buffer,
     axis_bind_group: wgpu::BindGroup,
     // Lighting
@@ -632,6 +637,44 @@ impl<'a> State<'a> {
         });
         let axis_cone_index_count = cone_indices.len() as u32;
 
+        // Disk (cap) at x=0 plane to close cone bases
+        let mut disk_vertices: Vec<CubeVertex> = Vec::with_capacity((sides + 1) as usize);
+        disk_vertices.push(CubeVertex {
+            position: [0.0, 0.0, 0.0],
+            uv: [0.5, 0.5],
+        }); // center
+        for i in 0..sides {
+            let a = two_pi * (i as f32) / (sides as f32);
+            let y = a.cos();
+            let z = a.sin();
+            let u = (y + 1.0) * 0.5;
+            let v = (z + 1.0) * 0.5;
+            disk_vertices.push(CubeVertex {
+                position: [0.0, y, z],
+                uv: [u, v],
+            });
+        }
+        let mut disk_indices: Vec<u16> = Vec::with_capacity((sides * 3) as usize);
+        let center_idx: u16 = 0;
+        for i in 0..sides {
+            let i0 = 1 + i as u16;
+            let i1 = 1 + ((i + 1) % sides) as u16;
+            // Use CCW winding facing +X direction
+            disk_indices.extend_from_slice(&[center_idx, i1, i0]);
+        }
+        let axis_disk_vertex_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Axis Disk Vertex Buffer"),
+                contents: bytemuck::cast_slice(&disk_vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let axis_disk_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Axis Disk Index Buffer"),
+            contents: bytemuck::cast_slice(&disk_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let axis_disk_index_count = disk_indices.len() as u32;
+
         // Axis instance transforms
         let shaft_len = 3.0f32;
         let head_len = 0.7f32;
@@ -721,6 +764,15 @@ impl<'a> State<'a> {
                 usage: wgpu::BufferUsages::VERTEX,
             });
         let axis_cone_instance_count = axis_cone_instances.len() as u32;
+
+        // Disk instances match cone transforms (cap at base)
+        let axis_disk_instance_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Axis Disk Instance Buffer"),
+                contents: bytemuck::cast_slice(&axis_cone_instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let axis_disk_instance_count = axis_cone_instances.len() as u32;
 
         let uniform_buffer_plane = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Uniform Buffer (Plane)"),
@@ -1088,7 +1140,12 @@ impl<'a> State<'a> {
         let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
         let mut text_atlas = TextAtlas::new(&device, &queue, config.format);
-        let text_renderer = TextRenderer::new(&mut text_atlas, &device, wgpu::MultisampleState::default(), None);
+        let text_renderer = TextRenderer::new(
+            &mut text_atlas,
+            &device,
+            wgpu::MultisampleState::default(),
+            None,
+        );
         let mut text_buffer = Buffer::new(&mut font_system, Metrics::new(16.0, 18.0));
         text_buffer.set_size(&mut font_system, config.width as f32, config.height as f32);
 
@@ -1123,12 +1180,17 @@ impl<'a> State<'a> {
             axis_cyl_index_buffer,
             axis_cone_vertex_buffer,
             axis_cone_index_buffer,
+            axis_disk_vertex_buffer,
+            axis_disk_index_buffer,
             axis_cyl_instance_buffer,
             axis_cone_instance_buffer,
+            axis_disk_instance_buffer,
             axis_cyl_index_count,
             axis_cone_index_count,
+            axis_disk_index_count,
             axis_cyl_instance_count,
             axis_cone_instance_count,
+            axis_disk_instance_count,
             axis_uniform_buffer,
             axis_bind_group,
             light_bind_group,
@@ -1178,8 +1240,11 @@ impl<'a> State<'a> {
             self.surface.configure(&self.device, &self.config);
 
             // HUD buffer size
-            self.text_buffer
-                .set_size(&mut self.font_system, self.config.width as f32, self.config.height as f32);
+            self.text_buffer.set_size(
+                &mut self.font_system,
+                self.config.width as f32,
+                self.config.height as f32,
+            );
 
             // Recreate depth resources
             self.depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1321,8 +1386,12 @@ impl<'a> State<'a> {
                 "FPS: {:.1}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- Space: toggle HUD",
                 self.fps
             );
-            self.text_buffer
-                .set_text(&mut self.font_system, &info, Attrs::new(), Shaping::Advanced);
+            self.text_buffer.set_text(
+                &mut self.font_system,
+                &info,
+                Attrs::new(),
+                Shaping::Advanced,
+            );
         }
 
         let frame = self.surface.get_current_texture()?;
@@ -1403,6 +1472,21 @@ impl<'a> State<'a> {
                 0..self.axis_cone_instance_count,
             );
 
+            // Axes: cone base caps (disks)
+            rpass.set_bind_group(0, &self.axis_bind_group, &[]);
+            rpass.set_bind_group(1, &self.light_bind_group, &[]);
+            rpass.set_vertex_buffer(0, self.axis_disk_vertex_buffer.slice(..));
+            rpass.set_vertex_buffer(1, self.axis_disk_instance_buffer.slice(..));
+            rpass.set_index_buffer(
+                self.axis_disk_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint16,
+            );
+            rpass.draw_indexed(
+                0..self.axis_disk_index_count,
+                0,
+                0..self.axis_disk_instance_count,
+            );
+
             // Cubes (instanced)
             rpass.set_pipeline(&self.cube_pipeline);
             rpass.set_bind_group(0, &self.uniform_bind_group_cube, &[]);
@@ -1417,7 +1501,6 @@ impl<'a> State<'a> {
             rpass.set_bind_group(0, &self.uniform_bind_group, &[]);
             rpass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             rpass.draw(0..3, 0..1);
-
         }
 
         // HUD text overlay in a separate pass without depth
