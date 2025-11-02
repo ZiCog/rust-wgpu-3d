@@ -113,11 +113,17 @@ impl InstanceRaw {
                     shader_location: 5,
                     format: wgpu::VertexFormat::Float32x4,
                 },
-                // color (vec3), padded to 16 bytes stride by _pad
+                // color (vec3)
                 wgpu::VertexAttribute {
                     offset: 64,
                     shader_location: 6,
                     format: wgpu::VertexFormat::Float32x3,
+                },
+                // time (reuse padding float)
+                wgpu::VertexAttribute {
+                    offset: 76,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32,
                 },
             ],
         }
@@ -140,6 +146,35 @@ impl PlaneVertex {
                 shader_location: 0,
                 format: wgpu::VertexFormat::Float32x3,
             }],
+        }
+    }
+}
+
+// Axis vertex with per-vertex normals for Phong shading
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct AxisVertex {
+    position: [f32; 3],
+    normal: [f32; 3],
+}
+
+impl AxisVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<AxisVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
         }
     }
 }
@@ -306,10 +341,14 @@ struct SkyParams {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct LightUniform {
-    dir: [f32; 3],
+    dir0: [f32; 3],
     _pad0: f32,
-    color: [f32; 3],
+    color0: [f32; 3],
     ambient: f32,
+    dir1: [f32; 3],
+    _pad1: f32,
+    color1: [f32; 3],
+    _pad2: f32,
 }
 
 // Convert OpenGL's clip space (z: -1..1) to WebGPU's (z: 0..1)
@@ -521,18 +560,32 @@ impl<'a> State<'a> {
         let cube_instances: Vec<InstanceCPU> = (0..500)
             .map(|_| {
                 let scale = rng.gen_range(0.25..4.0);
+                // Sample position with exclusion radius around origin (x,z)
+                // Use a safety margin based on cube half-diagonal to ensure no overlap
+                let (x, z) = loop {
+                    let x = rng.gen_range(-50.0f32..50.0);
+                    let z = rng.gen_range(-50.0f32..50.0);
+                    let half = 0.5 * scale;
+                    let r_safe = 2.0 + half * std::f32::consts::SQRT_2; // 2.0 + half-diagonal in xz
+                    if x * x + z * z >= r_safe * r_safe {
+                        break (x, z);
+                    }
+                };
                 InstanceCPU {
-                    pos: glam::Vec3::new(
-                        rng.gen_range(-50.0f32..50.0),
-                        0.0,
-                        rng.gen_range(-50.0f32..50.0),
-                    ),
+                    pos: glam::Vec3::new(x, 0.0, z),
                     scale,
-                    color: [
-                        rng.gen_range(0.3..1.0),
-                        rng.gen_range(0.3..1.0),
-                        rng.gen_range(0.3..1.0),
-                    ],
+                    color: {
+                        let primary = rng.gen_range(0..3);
+                        let mut c = [0.0f32; 3];
+                        for (i, ci) in c.iter_mut().enumerate() {
+                            *ci = if i == primary {
+                                rng.gen_range(0.9..1.0)
+                            } else {
+                                rng.gen_range(0.1..0.35)
+                            };
+                        }
+                        c
+                    },
                     rot_speed: glam::Vec3::new(
                         rng.gen_range(0.2..2.0),
                         rng.gen_range(0.2..2.0),
@@ -566,19 +619,19 @@ impl<'a> State<'a> {
         let sides = 32u32;
         let two_pi = std::f32::consts::TAU;
         // Cylinder: rings at x=0 and x=1
-        let mut cyl_vertices: Vec<CubeVertex> = Vec::with_capacity((sides * 2) as usize);
+        let mut cyl_vertices: Vec<AxisVertex> = Vec::with_capacity((sides * 2) as usize);
         for i in 0..sides {
             let a = two_pi * (i as f32) / (sides as f32);
             let y = a.cos();
             let z = a.sin();
-            let u = i as f32 / sides as f32;
-            cyl_vertices.push(CubeVertex {
+            let n = [0.0, y, z];
+            cyl_vertices.push(AxisVertex {
                 position: [0.0, y, z],
-                uv: [u, 0.0],
+                normal: n,
             });
-            cyl_vertices.push(CubeVertex {
+            cyl_vertices.push(AxisVertex {
                 position: [1.0, y, z],
-                uv: [u, 1.0],
+                normal: n,
             });
         }
         let mut cyl_indices: Vec<u16> = Vec::with_capacity((sides * 6) as usize);
@@ -602,21 +655,26 @@ impl<'a> State<'a> {
         let axis_cyl_index_count = cyl_indices.len() as u32;
 
         // Cone: base ring at x=0, apex at x=1
-        let mut cone_vertices: Vec<CubeVertex> = Vec::with_capacity((sides + 1) as usize);
+        let mut cone_vertices: Vec<AxisVertex> = Vec::with_capacity((sides + 1) as usize);
         for i in 0..sides {
             let a = two_pi * (i as f32) / (sides as f32);
             let y = a.cos();
             let z = a.sin();
-            let u = i as f32 / sides as f32;
-            cone_vertices.push(CubeVertex {
+            // Cone side normal approximation for base radius 0.2 and length 0.7
+            let k = 0.2f32 / 0.7f32; // axis component weight
+            let len = (k * k + y * y + z * z).sqrt();
+            let nx = k / len;
+            let ny = y / len;
+            let nz = z / len;
+            cone_vertices.push(AxisVertex {
                 position: [0.0, y, z],
-                uv: [u, 0.0],
+                normal: [nx, ny, nz],
             });
         }
         let apex_index = cone_vertices.len() as u16;
-        cone_vertices.push(CubeVertex {
+        cone_vertices.push(AxisVertex {
             position: [1.0, 0.0, 0.0],
-            uv: [0.5, 1.0],
+            normal: [1.0, 0.0, 0.0],
         });
         let mut cone_indices: Vec<u16> = Vec::with_capacity((sides * 3) as usize);
         for i in 0..sides {
@@ -638,20 +696,18 @@ impl<'a> State<'a> {
         let axis_cone_index_count = cone_indices.len() as u32;
 
         // Disk (cap) at x=0 plane to close cone bases
-        let mut disk_vertices: Vec<CubeVertex> = Vec::with_capacity((sides + 1) as usize);
-        disk_vertices.push(CubeVertex {
+        let mut disk_vertices: Vec<AxisVertex> = Vec::with_capacity((sides + 1) as usize);
+        disk_vertices.push(AxisVertex {
             position: [0.0, 0.0, 0.0],
-            uv: [0.5, 0.5],
+            normal: [1.0, 0.0, 0.0],
         }); // center
         for i in 0..sides {
             let a = two_pi * (i as f32) / (sides as f32);
             let y = a.cos();
             let z = a.sin();
-            let u = (y + 1.0) * 0.5;
-            let v = (z + 1.0) * 0.5;
-            disk_vertices.push(CubeVertex {
+            disk_vertices.push(AxisVertex {
                 position: [0.0, y, z],
-                uv: [u, v],
+                normal: [1.0, 0.0, 0.0],
             });
         }
         let mut disk_indices: Vec<u16> = Vec::with_capacity((sides * 3) as usize);
@@ -838,13 +894,18 @@ impl<'a> State<'a> {
             label: Some("uniform_bind_group_plane"),
         });
 
-        // Create light uniform + bind group
-        let sun_dir = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize();
+        // Create light uniform + bind group (two suns)
+        let sun0 = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize();
+        let sun1 = -sun0; // opposite direction (below the horizon relative to sun0)
         let light_data = LightUniform {
-            dir: sun_dir.to_array(),
+            dir0: sun0.to_array(),
             _pad0: 0.0,
-            color: [1.0, 1.0, 0.98],
-            ambient: 0.05,
+            color0: [1.0, 1.0, 0.98],
+            ambient: 0.02,
+            dir1: sun1.to_array(),
+            _pad1: 0.0,
+            color1: [0.95, 1.0, 1.0],
+            _pad2: 0.0,
         };
         let light_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Light Uniform Buffer"),
@@ -1005,18 +1066,18 @@ impl<'a> State<'a> {
             multiview: None,
         });
 
-        // Axes pipeline (solid color instanced cubes)
+        // Axes pipeline (per-vertex normals -> Phong lighting)
         let axis_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Axis Pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: "vs_cube",
-                buffers: &[CubeVertex::desc(), InstanceRaw::desc()],
+                entry_point: "vs_axis",
+                buffers: &[AxisVertex::desc(), InstanceRaw::desc()],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: "fs_solid",
+                entry_point: "fs_axis",
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
                     blend: Some(wgpu::BlendState::REPLACE),
@@ -1340,7 +1401,7 @@ impl<'a> State<'a> {
                 InstanceRaw {
                     model: model.to_cols_array_2d(),
                     color: c.color,
-                    _pad: 0.0,
+                    _pad: elapsed,
                 }
             })
             .collect();
@@ -1383,8 +1444,8 @@ impl<'a> State<'a> {
         // HUD: update text
         if self.hud_show {
             let info = format!(
-                "FPS: {:.1}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- Space: toggle HUD",
-                self.fps
+                "FPS: {:.1}  |  Cam x: {:+.2}  z: {:+.2}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- Space: toggle HUD",
+                self.fps, self.camera_pos.x, self.camera_pos.z
             );
             self.text_buffer.set_text(
                 &mut self.font_system,

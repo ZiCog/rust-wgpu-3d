@@ -51,8 +51,8 @@ fn fs_sky(in: VsOutSky) -> @location(0) vec4<f32> {
 
     // Gradient
     let y = clamp(uv.y, 0.0, 1.0);
-    let sky_top = vec3<f32>(0.2, 0.5, 0.9);
-    let sky_bottom = vec3<f32>(0.7, 0.85, 1.0);
+    let sky_top = vec3<f32>(0.05, 0.12, 0.22);
+    let sky_bottom = vec3<f32>(0.18, 0.24, 0.30);
     var col = mix(sky_bottom, sky_top, y);
 
     // Simple FBM clouds
@@ -66,7 +66,7 @@ fn fs_sky(in: VsOutSky) -> @location(0) vec4<f32> {
         freq = freq * 2.0;
     }
     let clouds = smoothstep(0.6, 0.85, n);
-    col = mix(col, vec3<f32>(1.0), clouds * 0.7);
+    col = mix(col, vec3<f32>(1.0), clouds * 0.35);
 
     return vec4<f32>(col, 1.0);
 }
