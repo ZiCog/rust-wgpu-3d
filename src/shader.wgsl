@@ -121,7 +121,7 @@ fn fs_cube(in: VsOutCube) -> @location(0) vec4<f32> {
     let duv = in.uv - center;
     let d = max(length(duv), 1e-4);
     let k = 48.0;           // wave number (2π / wavelength)
-    let speed = 4.0;        // wave speed factor
+    let speed = -4.0;       // wave speed factor
     let phase = in.time * speed * 4.0;
     let dh_dd = cos(k * d + phase) * k;
     grad_h = dh_dd * (duv / d);

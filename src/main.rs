@@ -1,5 +1,5 @@
 use std::iter;
-use std::time::Instant;
+use instant::Instant;
 
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
@@ -9,8 +9,8 @@ use winit::window::WindowBuilder;
 
 // Text rendering (HUD)
 use glyphon::{
-    Attrs, Buffer, Color, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
-    TextAtlas, TextBounds, TextRenderer,
+    Attrs, Buffer, Cache, Color, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
+    TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
 #[repr(C)]
@@ -447,6 +447,7 @@ struct State<'a> {
 
     // HUD / text rendering
     hud_show: bool,
+    hud_enabled: bool,
     fps: f32,
     frame_count: u32,
     last_fps_instant: Instant,
@@ -455,13 +456,48 @@ struct State<'a> {
     text_atlas: TextAtlas,
     text_renderer: TextRenderer,
     text_buffer: Buffer,
+    viewport: Viewport,
 }
 
 impl<'a> State<'a> {
     async fn new(window: &'a winit::window::Window) -> Self {
         let size = window.inner_size();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if size.width == 0 || size.height == 0 {
+                use winit::platform::web::WindowExtWebSys;
+                let web_win = web_sys::window().expect("no window");
+                let dpr = web_win.device_pixel_ratio();
+                let w_css = web_win
+                    .inner_width()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(800.0);
+                let h_css = web_win
+                    .inner_height()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(600.0);
+                let w_px = (w_css * dpr).round().max(1.0) as u32;
+                let h_px = (h_css * dpr).round().max(1.0) as u32;
+                if let Some(canvas) = window.canvas() {
+                    canvas.set_width(w_px);
+                    canvas.set_height(h_px);
+                }
+                let _ = w_px; let _ = h_px; // backing size set on canvas; winit will report new size via events
+            }
+        }
 
-        let instance = wgpu::Instance::default();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(target_arch = "wasm32") {
+                wgpu::Backends::GL
+            } else {
+                wgpu::Backends::PRIMARY
+            },
+            flags: wgpu::InstanceFlags::default(),
+            dx12_shader_compiler: wgpu::Dx12Compiler::default(),
+            gles_minor_version: wgpu::Gles3MinorVersion::default(),
+        });
         let surface = instance
             .create_surface(window)
             .expect("Failed to create surface");
@@ -475,12 +511,21 @@ impl<'a> State<'a> {
             .await
             .expect("No suitable GPU adapters found on the system!");
 
+        // Work around WebGPU limit name mismatches across browser versions by
+        // requesting conservative limits on the web.
+        let required_limits = if cfg!(target_arch = "wasm32") {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits,
+                    memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
             )
@@ -489,8 +534,11 @@ impl<'a> State<'a> {
 
         let caps = surface.get_capabilities(&adapter);
 
+        // On web, winit might still report 0 before first layout; fall back to 1x1.
+        let init_w = if size.width == 0 { 1 } else { size.width };
+        let init_h = if size.height == 0 { 1 } else { size.height };
         let mut config = surface
-            .get_default_config(&adapter, size.width, size.height)
+            .get_default_config(&adapter, init_w, init_h)
             .expect("Surface unsupported by adapter");
 
         if !config.format.is_srgb()
@@ -1030,6 +1078,7 @@ impl<'a> State<'a> {
                 module: &shader,
                 entry_point: "vs_triangle",
                 buffers: &[Vertex::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -1039,6 +1088,7 @@ impl<'a> State<'a> {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1062,6 +1112,7 @@ impl<'a> State<'a> {
                 alpha_to_coverage_enabled: false,
             },
             multiview: None,
+            cache: None,
         });
 
         // Cube pipeline
@@ -1073,6 +1124,7 @@ impl<'a> State<'a> {
                 entry_point: "vs_cube",
                 // Vertex buffer 0: mesh vertices, 1: per-instance data
                 buffers: &[CubeVertex::desc(), InstanceRaw::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -1082,6 +1134,7 @@ impl<'a> State<'a> {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1105,6 +1158,7 @@ impl<'a> State<'a> {
                 alpha_to_coverage_enabled: false,
             },
             multiview: None,
+            cache: None,
         });
 
         // Axes pipeline (per-vertex normals -> Phong lighting)
@@ -1115,6 +1169,7 @@ impl<'a> State<'a> {
                 module: &shader,
                 entry_point: "vs_axis",
                 buffers: &[AxisVertex::desc(), InstanceRaw::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -1124,6 +1179,7 @@ impl<'a> State<'a> {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1147,6 +1203,7 @@ impl<'a> State<'a> {
                 alpha_to_coverage_enabled: false,
             },
             multiview: None,
+            cache: None,
         });
 
         // Plane pipeline
@@ -1157,6 +1214,7 @@ impl<'a> State<'a> {
                 module: &shader,
                 entry_point: "vs_plane",
                 buffers: &[PlaneVertex::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -1166,6 +1224,7 @@ impl<'a> State<'a> {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1189,6 +1248,7 @@ impl<'a> State<'a> {
                 alpha_to_coverage_enabled: false,
             },
             multiview: None,
+            cache: None,
         });
 
         // Sky pipeline (full-screen triangle)
@@ -1204,6 +1264,7 @@ impl<'a> State<'a> {
                 module: &sky_shader,
                 entry_point: "vs_sky",
                 buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &sky_shader,
@@ -1213,6 +1274,7 @@ impl<'a> State<'a> {
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1236,20 +1298,39 @@ impl<'a> State<'a> {
                 alpha_to_coverage_enabled: false,
             },
             multiview: None,
+            cache: None,
         });
 
         // HUD text: setup glyphon
+        #[cfg(target_arch = "wasm32")]
+        let mut font_system = {
+            use glyphon::fontdb;
+            use std::sync::Arc;
+            // Embed a bundled font for WebAssembly builds to avoid missing system fonts
+            const WEB_FONT: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+            FontSystem::new_with_fonts([fontdb::Source::Binary(Arc::new(WEB_FONT.to_vec()))])
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
-        let mut text_atlas = TextAtlas::new(&device, &queue, config.format);
+        let cache = Cache::new(&device);
+        let mut text_atlas = TextAtlas::new(&device, &queue, &cache, config.format);
         let text_renderer = TextRenderer::new(
             &mut text_atlas,
             &device,
             wgpu::MultisampleState::default(),
             None,
         );
-        let mut text_buffer = Buffer::new(&mut font_system, Metrics::new(16.0, 18.0));
-        text_buffer.set_size(&mut font_system, config.width as f32, config.height as f32);
+        let text_buffer = Buffer::new(&mut font_system, Metrics::new(16.0, 18.0));
+        // Setup viewport for text rendering and initialize to the current size
+        let mut viewport = Viewport::new(&device, &cache);
+        viewport.update(
+            &queue,
+            Resolution {
+                width: config.width,
+                height: config.height,
+            },
+        );
 
         Self {
             size,
@@ -1333,6 +1414,7 @@ impl<'a> State<'a> {
 
             // HUD
             hud_show: true,
+            hud_enabled: true,
             fps: 0.0,
             frame_count: 0,
             last_fps_instant: Instant::now(),
@@ -1341,6 +1423,7 @@ impl<'a> State<'a> {
             text_atlas,
             text_renderer,
             text_buffer,
+            viewport,
         }
     }
 
@@ -1352,10 +1435,12 @@ impl<'a> State<'a> {
             self.surface.configure(&self.device, &self.config);
 
             // HUD buffer size
-            self.text_buffer.set_size(
-                &mut self.font_system,
-                self.config.width as f32,
-                self.config.height as f32,
+            self.viewport.update(
+                &self.queue,
+                Resolution {
+                    width: self.config.width,
+                    height: self.config.height,
+                },
             );
 
             // Recreate depth resources
@@ -1547,7 +1632,7 @@ impl<'a> State<'a> {
         }
 
         // HUD: update text
-        if self.hud_show {
+        if self.hud_show && self.hud_enabled {
             let rot_status = if self.rotation_enabled {
                 "rotating"
             } else {
@@ -1683,16 +1768,13 @@ impl<'a> State<'a> {
         }
 
         // HUD text overlay in a separate pass without depth
-        if self.hud_show {
+        if self.hud_show && self.hud_enabled {
             let _ = self.text_renderer.prepare(
                 &self.device,
                 &self.queue,
                 &mut self.font_system,
                 &mut self.text_atlas,
-                Resolution {
-                    width: self.config.width,
-                    height: self.config.height,
-                },
+                &self.viewport,
                 std::iter::once(TextArea {
                     buffer: &self.text_buffer,
                     left: 12.0,
@@ -1705,10 +1787,10 @@ impl<'a> State<'a> {
                         bottom: self.config.height as i32,
                     },
                     default_color: Color::rgb(255, 255, 255),
+                    custom_glyphs: &[],
                 }),
                 &mut self.swash_cache,
             );
-
             let mut hud_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1723,7 +1805,9 @@ impl<'a> State<'a> {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            let _ = self.text_renderer.render(&self.text_atlas, &mut hud_pass);
+            let _ = self
+                .text_renderer
+                .render(&self.text_atlas, &self.viewport, &mut hud_pass);
         }
 
         self.queue.submit(iter::once(encoder.finish()));
@@ -1752,6 +1836,22 @@ async fn run() {
     let window = Box::leak(Box::new(window));
 
     let window_ref: &'static winit::window::Window = &*window;
+
+    // On web, ensure the canvas exists in the DOM before wgpu creates the Surface
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::WindowExtWebSys;
+        let canvas = window_ref.canvas().expect("failed to get winit canvas");
+        let window = web_sys::window().expect("no global `window`");
+        let document = window.document().expect("should have a document");
+        let body = document.body().expect("document should have a body");
+        // Append the canvas to the document body
+        body.append_child(&canvas).expect("append canvas to body");
+        // Match canvas backing size to window size for crisp rendering
+        let size = window_ref.inner_size();
+        canvas.set_width(size.width);
+        canvas.set_height(size.height);
+    }
 
     let mut state = State::new(window_ref).await;
 
@@ -1881,3 +1981,7 @@ pub fn wasm_main() {
         run().await;
     });
 }
+
+// Provide a dummy `main` on wasm to satisfy the binary crate requirement.
+#[cfg(target_arch = "wasm32")]
+fn main() {}

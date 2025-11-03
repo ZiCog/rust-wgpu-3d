@@ -4,18 +4,30 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-wgpu = "0.19"
 winit = "0.29"
 pollster = "0.3"
 glam = "0.27"
 log = "0.4"
-env_logger = "0.11"
 bytemuck = { version = "1.14", features = ["derive"] }
 rand = { version = "0.8", features = ["std", "std_rng"] }
-glyphon = "0.5"
+glyphon = "=0.6.0"
+instant = { version = "0.1", features = ["wasm-bindgen"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger = "0.11"
+wgpu = "=22.1.0"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
 console_log = "0.2"
+getrandom = { version = "0.2", features = ["js"] }
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "HtmlCanvasElement",
+    "Element",
+    "Node"
+] }
+wgpu = { version = "=22.1.0", default-features = false, features = ["webgl", "wgsl"] }
