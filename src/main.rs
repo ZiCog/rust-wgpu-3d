@@ -344,11 +344,19 @@ struct LightUniform {
     dir0: [f32; 3],
     _pad0: f32,
     color0: [f32; 3],
-    ambient: f32,
+    _padc0: f32,
     dir1: [f32; 3],
     _pad1: f32,
     color1: [f32; 3],
+    _padc1: f32,
+    dir2: [f32; 3],
     _pad2: f32,
+    color2: [f32; 3],
+    _padc2: f32,
+    dir3: [f32; 3],
+    _pad3: f32,
+    color3: [f32; 3],
+    ambient: f32,
 }
 
 // Convert OpenGL's clip space (z: -1..1) to WebGPU's (z: 0..1)
@@ -401,6 +409,13 @@ struct State<'a> {
     axis_bind_group: wgpu::BindGroup,
     // Lighting
     light_bind_group: wgpu::BindGroup,
+    light_uniform_buffer: wgpu::Buffer,
+    light_red_on: bool,
+    light_green_on: bool,
+    light_blue_on: bool,
+    light_yellow_on: bool,
+    light_ambient_on: bool,
+    ambient_value: f32,
     // Global scale for non-axis objects
     world_scale: f32,
     // Plane
@@ -426,6 +441,9 @@ struct State<'a> {
     rotating: bool,
 
     start_time: Instant,
+    rotation_enabled: bool,
+    rotation_time: f32,
+    last_frame_instant: Instant,
 
     // HUD / text rendering
     hud_show: bool,
@@ -557,22 +575,34 @@ impl<'a> State<'a> {
         // Create cube instances (positions, colors, scales, and rotation speeds)
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-        let cube_instances: Vec<InstanceCPU> = (0..500)
-            .map(|_| {
-                let scale = rng.gen_range(0.25..4.0);
-                // Sample position with exclusion radius around origin (x,z)
-                // Use a safety margin based on cube half-diagonal to ensure no overlap
-                let (x, z) = loop {
-                    let x = rng.gen_range(-50.0f32..50.0);
-                    let z = rng.gen_range(-50.0f32..50.0);
-                    let half = 0.5 * scale;
-                    let r_safe = 2.0 + half * std::f32::consts::SQRT_2; // 2.0 + half-diagonal in xz
-                    if x * x + z * z >= r_safe * r_safe {
-                        break (x, z);
-                    }
-                };
-                InstanceCPU {
-                    pos: glam::Vec3::new(x, 0.0, z),
+
+        // Place cubes without collisions using bounding spheres; ensure d(xz) >= r_i + r_j
+        let target_cubes = 500usize;
+        let mut placed: Vec<(glam::Vec2, f32)> = Vec::with_capacity(target_cubes);
+        let mut cube_instances: Vec<InstanceCPU> = Vec::with_capacity(target_cubes);
+        while cube_instances.len() < target_cubes {
+            let scale = rng.gen_range(0.25..4.0);
+            let r = 0.5 * scale * (3.0f32).sqrt(); // bounding sphere radius
+            let mut found = None;
+            for _ in 0..2000 {
+                // Sample within world bounds
+                let x = rng.gen_range(-50.0f32..50.0);
+                let z = rng.gen_range(-50.0f32..50.0);
+                let p = glam::Vec2::new(x, z);
+                let margin = 0.1f32;
+                let ok = placed.iter().all(|(q, rq)| {
+                    let d2 = (p - *q).length_squared();
+                    d2 >= (r + *rq + margin) * (r + *rq + margin)
+                });
+                if ok {
+                    found = Some((p, r));
+                    break;
+                }
+            }
+            if let Some((p, r)) = found {
+                placed.push((p, r));
+                cube_instances.push(InstanceCPU {
+                    pos: glam::Vec3::new(p.x, 0.0, p.y),
                     scale,
                     color: {
                         let primary = rng.gen_range(0..3);
@@ -591,9 +621,10 @@ impl<'a> State<'a> {
                         rng.gen_range(0.2..2.0),
                         rng.gen_range(0.2..2.0),
                     ),
-                }
-            })
-            .collect();
+                });
+            }
+            // If not found in 2000 tries, loop continues with a new random scale and position
+        }
         // Initialize GPU instance buffer with time=0 transforms
         let initial_raw: Vec<InstanceRaw> = cube_instances
             .iter()
@@ -894,18 +925,28 @@ impl<'a> State<'a> {
             label: Some("uniform_bind_group_plane"),
         });
 
-        // Create light uniform + bind group (two suns)
-        let sun0 = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize();
-        let sun1 = -sun0; // opposite direction (below the horizon relative to sun0)
+        // Create light uniform + bind group (four colored lights)
+        let sun0 = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize(); // red
+        let sun1 = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize(); // blue
+        let sun2 = glam::Vec3::new(0.5, 0.70710677, -0.5).normalize(); // green
+        let sun3 = glam::Vec3::new(-0.5, 0.70710677, -0.5).normalize(); // yellow
         let light_data = LightUniform {
             dir0: sun0.to_array(),
             _pad0: 0.0,
-            color0: [1.0, 1.0, 0.98],
-            ambient: 0.02,
+            color0: [1.0, 0.0, 0.0], // red
+            _padc0: 0.0,
             dir1: sun1.to_array(),
             _pad1: 0.0,
-            color1: [0.95, 1.0, 1.0],
+            color1: [0.0, 0.0, 1.0], // blue
+            _padc1: 0.0,
+            dir2: sun2.to_array(),
             _pad2: 0.0,
+            color2: [0.0, 1.0, 0.0], // green
+            _padc2: 0.0,
+            dir3: sun3.to_array(),
+            _pad3: 0.0,
+            color3: [1.0, 1.0, 0.0], // yellow
+            ambient: 0.02,
         };
         let light_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Light Uniform Buffer"),
@@ -1255,6 +1296,13 @@ impl<'a> State<'a> {
             axis_uniform_buffer,
             axis_bind_group,
             light_bind_group,
+            light_uniform_buffer,
+            light_red_on: true,
+            light_green_on: true,
+            light_blue_on: true,
+            light_yellow_on: true,
+            light_ambient_on: true,
+            ambient_value: 0.08,
             world_scale,
             // Plane
             plane_pipeline,
@@ -1279,6 +1327,9 @@ impl<'a> State<'a> {
             rotating: false,
 
             start_time: Instant::now(),
+            rotation_enabled: true,
+            rotation_time: 0.0,
+            last_frame_instant: Instant::now(),
 
             // HUD
             hud_show: true,
@@ -1331,6 +1382,13 @@ impl<'a> State<'a> {
     fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
         // Compute per-object transforms and upload
         let elapsed = self.start_time.elapsed().as_secs_f32();
+        // Accumulate cube rotation time only when enabled
+        let now_frame = Instant::now();
+        let frame_dt = (now_frame - self.last_frame_instant).as_secs_f32();
+        self.last_frame_instant = now_frame;
+        if self.rotation_enabled {
+            self.rotation_time += frame_dt;
+        }
         let angle = elapsed * std::f32::consts::TAU; // 1 rps
         let aspect = self.config.width as f32 / self.config.height as f32;
         let proj =
@@ -1378,11 +1436,12 @@ impl<'a> State<'a> {
         );
 
         // Update per-instance model matrices for rotation and scale
+        let rot_elapsed = self.rotation_time;
         let raws: Vec<InstanceRaw> = self
             .cube_instances
             .iter()
             .map(|c| {
-                let angles = c.rot_speed * elapsed;
+                let angles = c.rot_speed * rot_elapsed;
                 // Build rotation (XYZ Euler)
                 let rot3 =
                     glam::Mat3::from_euler(glam::EulerRot::XYZ, angles.x, angles.y, angles.z);
@@ -1431,6 +1490,52 @@ impl<'a> State<'a> {
             bytemuck::cast_slice(&[sky_params]),
         );
 
+        // Update lights (toggles)
+        let sun0 = glam::Vec3::new(0.5, 0.70710677, 0.5).normalize(); // red
+        let sun1 = glam::Vec3::new(-0.5, 0.70710677, 0.5).normalize(); // blue
+        let sun2 = glam::Vec3::new(0.5, 0.70710677, -0.5).normalize(); // green
+        let sun3 = glam::Vec3::new(-0.5, 0.70710677, -0.5).normalize(); // yellow
+        let ld = LightUniform {
+            dir0: sun0.to_array(),
+            _pad0: 0.0,
+            color0: if self.light_red_on {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            },
+            _padc0: 0.0,
+            dir1: sun1.to_array(),
+            _pad1: 0.0,
+            color1: if self.light_blue_on {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            },
+            _padc1: 0.0,
+            dir2: sun2.to_array(),
+            _pad2: 0.0,
+            color2: if self.light_green_on {
+                [0.0, 1.0, 0.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            },
+            _padc2: 0.0,
+            dir3: sun3.to_array(),
+            _pad3: 0.0,
+            color3: if self.light_yellow_on {
+                [1.0, 1.0, 0.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            },
+            ambient: if self.light_ambient_on {
+                self.ambient_value
+            } else {
+                0.0
+            },
+        };
+        self.queue
+            .write_buffer(&self.light_uniform_buffer, 0, bytemuck::cast_slice(&[ld]));
+
         // FPS calc
         self.frame_count += 1;
         let now = Instant::now();
@@ -1443,9 +1548,22 @@ impl<'a> State<'a> {
 
         // HUD: update text
         if self.hud_show {
+            let rot_status = if self.rotation_enabled {
+                "rotating"
+            } else {
+                "paused"
+            };
             let info = format!(
-                "FPS: {:.1}  |  Cam x: {:+.2}  z: {:+.2}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- Space: toggle HUD",
-                self.fps, self.camera_pos.x, self.camera_pos.z
+                "FPS: {:.1}  |  Cam x: {:+.2}  z: {:+.2}\nCubes: {}\nLights: R={} G={} B={} Y={} A={}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- S: toggle cube rotation\n- R/G/B/Y: toggle red/green/blue/yellow lights\n- A: toggle ambient light\n- Space: toggle HUD",
+                self.fps,
+                self.camera_pos.x,
+                self.camera_pos.z,
+                rot_status,
+                if self.light_red_on { "on" } else { "off" },
+                if self.light_green_on { "on" } else { "off" },
+                if self.light_blue_on { "on" } else { "off" },
+                if self.light_yellow_on { "on" } else { "off" },
+                if self.light_ambient_on { "on" } else { "off" },
             );
             self.text_buffer.set_text(
                 &mut self.font_system,
@@ -1704,6 +1822,24 @@ async fn run() {
                                     state.camera_yaw.cos(),
                                 );
                                 state.camera_pos -= forward * 0.1;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyS)) => {
+                                state.rotation_enabled = !state.rotation_enabled;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyR)) => {
+                                state.light_red_on = !state.light_red_on;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyG)) => {
+                                state.light_green_on = !state.light_green_on;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyB)) => {
+                                state.light_blue_on = !state.light_blue_on;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyY)) => {
+                                state.light_yellow_on = !state.light_yellow_on;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyA)) => {
+                                state.light_ambient_on = !state.light_ambient_on;
                             }
                             _ => {}
                         }

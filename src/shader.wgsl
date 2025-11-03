@@ -29,16 +29,24 @@ fn fs_triangle(in: VsOutTri) -> @location(0) vec4<f32> {
     return vec4<f32>(in.color, 1.0);
 }
 
-// Lighting uniforms (two directional suns + ambient)
+// Lighting uniforms (four directional suns + ambient)
 struct Lights {
     dir0: vec3<f32>, // light 0 direction (world)
     _pad0: f32,
     color0: vec3<f32>,
-    ambient: f32,
+    _padc0: f32,
     dir1: vec3<f32>, // light 1 direction (world)
     _pad1: f32,
     color1: vec3<f32>,
+    _padc1: f32,
+    dir2: vec3<f32>, // light 2 direction (world)
     _pad2: f32,
+    color2: vec3<f32>,
+    _padc2: f32,
+    dir3: vec3<f32>, // light 3 direction (world)
+    _pad3: f32,
+    color3: vec3<f32>,
+    ambient: f32,
 };
 
 @group(1) @binding(0)
@@ -107,32 +115,26 @@ fn hash23(p: vec3<f32>) -> vec2<f32> {
 
 @fragment
 fn fs_cube(in: VsOutCube) -> @location(0) vec4<f32> {
-    // Multiple ripple centers with time-varying phase and varied wavelengths
-    var acc = vec3<f32>(0.0);
+    // Single radial ripple centered on each cube face
     var grad_h = vec2<f32>(0.0);
-    let N: u32 = 8u;
-    for (var i: u32 = 0u; i < N; i = i + 1u) {
-        let seed = vec3<f32>(f32(in.inst_id), f32(in.face_id), f32(i));
-        let center = hash23(seed);
-        let speed = 1.0 + 2.0 * hash31(seed + vec3<f32>(11.1, 22.2, 33.3));
-        let k = mix(12.0, 36.0, hash31(seed + vec3<f32>(3.1, 4.2, 5.3)));
-        let phi0 = 6.28318530718 * hash31(seed + vec3<f32>(7.7, 8.8, 9.9));
-        let duv = in.uv - center;
-        let d = max(length(duv), 1e-4);
-        let phase = in.time * speed * 4.0 + phi0;
-        // Accumulate color contribution (used only for potential future effects)
-        acc = acc
-            + vec3<f32>(
-                sin(k * d + phase),
-                sin(k * d + phase + 2.09439510239),
-                sin(k * d + phase + 4.18879020479),
-            );
-        // Height gradient contribution
-        let dh_dd = cos(k * d + phase) * k;
-        grad_h = grad_h + dh_dd * (duv / d);
-    }
-    // Color is constant per instance; ripples only perturb normals for lighting
-    var col = in.color;
+    let center = vec2<f32>(0.5, 0.5);
+    let duv = in.uv - center;
+    let d = max(length(duv), 1e-4);
+    let k = 48.0;           // wave number (2π / wavelength)
+    let speed = 4.0;        // wave speed factor
+    let phase = in.time * speed * 4.0;
+    let dh_dd = cos(k * d + phase) * k;
+    grad_h = dh_dd * (duv / d);
+
+    // Edge falloff: fade bump amplitude to 0 at UV edges to avoid discontinuities
+    let s_edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
+    let t_edge = clamp(s_edge * 2.0, 0.0, 1.0); // 0 at edges, 1 at center
+    let edge_p = 2.0; // 1.0 = linear falloff, >1.0 = more exponential-like
+    let falloff = pow(t_edge, edge_p);
+    grad_h = grad_h * falloff;
+
+    // White cubes; ripples only affect normals for lighting
+    var col = vec3<f32>(1.0);
 
     // Derive dP/du and dP/dv to convert height gradient to normal perturbation
     let dPdx = dpdx(in.world_pos);
@@ -155,20 +157,25 @@ fn fs_cube(in: VsOutCube) -> @location(0) vec4<f32> {
 
     // Base geometric normal
     let n_geom = normalize(cross(dPdx, dPdy));
-    // Clamp gradient magnitude to avoid excessive dark patches
-    let g_len = max(length(grad_h), 1e-5);
-    let grad_dir = grad_h / g_len;
-    let grad_clamped = grad_dir * min(g_len, 0.6);
-    let bump_strength = 0.06;
-    let n_pert = normalize(n_geom - bump_strength * (dPdu * grad_clamped.x + dPdv * grad_clamped.y));
 
+    // Small-slope tangent-plane bump: preserves sinusoidal variation
+    let bump_strength = 0.02;
+    let n_pert = normalize(n_geom - bump_strength * (dPdu * grad_h.x + dPdv * grad_h.y));
+
+    // Standard Lambert diffuse
     let l0 = normalize(u_lights.dir0);
     let l1 = normalize(u_lights.dir1);
+    let l2 = normalize(u_lights.dir2);
+    let l3 = normalize(u_lights.dir3);
     let nd0 = max(dot(n_pert, l0), 0.0);
     let nd1 = max(dot(n_pert, l1), 0.0);
-    // Apply a small diffuse floor to prevent total darkness in micro-crevices
-    let nd_soft = max(max(nd0, nd1), 0.12);
-    let lit = u_lights.color0 * nd0 + u_lights.color1 * nd1 + vec3<f32>(u_lights.ambient) * (1.0 - 0.5 * (1.0 - nd_soft));
+    let nd2 = max(dot(n_pert, l2), 0.0);
+    let nd3 = max(dot(n_pert, l3), 0.0);
+    let lit = u_lights.color0 * nd0
+            + u_lights.color1 * nd1
+            + u_lights.color2 * nd2
+            + u_lights.color3 * nd3
+            + vec3<f32>(u_lights.ambient);
     col = col * lit;
 
     return vec4<f32>(col, 1.0);
@@ -218,7 +225,13 @@ fn fs_axis(in: VsOutAxis) -> @location(0) vec4<f32> {
     let n = normalize(in.world_n);
     let nd0 = max(dot(n, normalize(u_lights.dir0)), 0.0);
     let nd1 = max(dot(n, normalize(u_lights.dir1)), 0.0);
-    let lit = u_lights.color0 * nd0 + u_lights.color1 * nd1 + vec3<f32>(u_lights.ambient);
+    let nd2 = max(dot(n, normalize(u_lights.dir2)), 0.0);
+    let nd3 = max(dot(n, normalize(u_lights.dir3)), 0.0);
+    let lit = u_lights.color0 * nd0
+            + u_lights.color1 * nd1
+            + u_lights.color2 * nd2
+            + u_lights.color3 * nd3
+            + vec3<f32>(u_lights.ambient);
     let col = in.color * lit;
     return vec4<f32>(col, 1.0);
 }
@@ -258,7 +271,13 @@ fn fs_plane(in: VsOutPlane) -> @location(0) vec4<f32> {
     let n = vec3<f32>(0.0, 1.0, 0.0);
     let nd0 = max(dot(n, normalize(u_lights.dir0)), 0.0);
     let nd1 = max(dot(n, normalize(u_lights.dir1)), 0.0);
-    let lit = u_lights.color0 * nd0 + u_lights.color1 * nd1 + vec3<f32>(u_lights.ambient);
+    let nd2 = max(dot(n, normalize(u_lights.dir2)), 0.0);
+    let nd3 = max(dot(n, normalize(u_lights.dir3)), 0.0);
+    let lit = u_lights.color0 * nd0
+            + u_lights.color1 * nd1
+            + u_lights.color2 * nd2
+            + u_lights.color3 * nd3
+            + vec3<f32>(u_lights.ambient);
     col = col * lit;
 
     return vec4<f32>(col, 1.0);
