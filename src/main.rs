@@ -7,6 +7,9 @@ use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEve
 use winit::event_loop::EventLoop;
 use winit::window::WindowBuilder;
 
+mod obj_loader;
+use obj_loader::{Model, ModelUniforms, ModelVertex};
+
 // Text rendering (HUD)
 use glyphon::{
     Attrs, Buffer, Cache, Color, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
@@ -359,6 +362,18 @@ struct LightUniform {
     ambient: f32,
 }
 
+// Light uniforms for model.wgsl (single point/directional-like light)
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ModelLightUniform {
+    position: [f32; 3],
+    _pad0: f32,
+    color: [f32; 3],
+    ambient: f32,
+    view_pos: [f32; 3],
+    _pad1: f32,
+}
+
 // Convert OpenGL's clip space (z: -1..1) to WebGPU's (z: 0..1)
 const OPENGL_TO_WGPU_MATRIX: glam::Mat4 = glam::Mat4::from_cols_array_2d(&[
     [1.0, 0.0, 0.0, 0.0],
@@ -433,6 +448,17 @@ struct State<'a> {
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
     depth_format: wgpu::TextureFormat,
+
+    // Model (eyeball)
+    model: Option<Model>,
+    model_pipeline: Option<wgpu::RenderPipeline>,
+    model_transparent_pipeline: Option<wgpu::RenderPipeline>,
+    model_uniform_buffer: wgpu::Buffer,
+    model_uniform_bind_group: wgpu::BindGroup,
+    model_uniforms: ModelUniforms,
+    model_light_uniform_buffer: wgpu::Buffer,
+    model_light_bind_group: wgpu::BindGroup,
+    show_model: bool,
 
     // Camera controls
     camera_yaw: f32,
@@ -1315,6 +1341,246 @@ impl<'a> State<'a> {
             cache: None,
         });
 
+        // Model: create bind group layouts
+        let model_uniform_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("model_uniform_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let model_light_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("model_light_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let material_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material_bgl"),
+            entries: &[
+                // diffuse
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // normal
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // specular
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        // Model shader + pipeline
+        let model_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Model Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("model.wgsl").into()),
+        });
+        let model_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Model Pipeline Layout"),
+            bind_group_layouts: &[
+                &model_uniform_bind_group_layout,
+                &model_light_bind_group_layout,
+                &material_bind_group_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+        let model_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Model Pipeline"),
+            layout: Some(&model_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &model_shader,
+                entry_point: "vs_main",
+                buffers: &[ModelVertex::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &model_shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+
+        // Transparent model pipeline (for cornea)
+        let model_transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Model Transparent Pipeline"),
+            layout: Some(&model_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &model_shader,
+                entry_point: "vs_main",
+                buffers: &[ModelVertex::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &model_shader,
+                entry_point: "fs_transparent",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false, // don't write depth for transparent
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+
+        // Model uniforms
+        let mut model_uniforms = ModelUniforms::new();
+        let model_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Model Uniform Buffer"),
+            size: std::mem::size_of::<ModelUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let model_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &model_uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: model_uniform_buffer.as_entire_binding() }],
+            label: Some("model_uniform_bind_group"),
+        });
+
+        // Model light uniform (single light + camera position)
+        let cam_init = glam::Vec3::new(0.0, 0.6, -2.5);
+        let mlight = ModelLightUniform {
+            position: [3.0, 4.0, -2.0],
+            _pad0: 0.0,
+            color: [1.0, 1.0, 1.0],
+            ambient: 0.1,
+            view_pos: cam_init.to_array(),
+            _pad1: 0.0,
+        };
+        let model_light_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Model Light Uniform Buffer"),
+            size: std::mem::size_of::<ModelLightUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&model_light_uniform_buffer, 0, bytemuck::cast_slice(&[mlight]));
+        let model_light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &model_light_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: model_light_uniform_buffer.as_entire_binding() }],
+            label: Some("model_light_bind_group"),
+        });
+
+        // Load model (OBJ)
+        let model = match Model::load(
+            &device,
+            &queue,
+            &material_bind_group_layout,
+            std::path::Path::new("assets/obj/eyeball/eyeball.obj"),
+        )
+        .await
+        {
+            Ok(m) => Some(m),
+            Err(e) => {
+                log::warn!("Failed to load model: {:?}", e);
+                None
+            }
+        };
+
         // HUD text: setup glyphon
         #[cfg(target_arch = "wasm32")]
         let mut font_system = {
@@ -1414,6 +1680,17 @@ impl<'a> State<'a> {
             depth_texture,
             depth_view,
             depth_format,
+
+            // Model
+            model,
+            model_pipeline: Some(model_pipeline),
+            model_transparent_pipeline: Some(model_transparent_pipeline),
+            model_uniform_buffer,
+            model_uniform_bind_group,
+            model_uniforms,
+            model_light_uniform_buffer,
+            model_light_bind_group,
+            show_model: true,
 
             // Camera
             camera_yaw: 0.0,
@@ -1549,6 +1826,29 @@ impl<'a> State<'a> {
             &self.axis_uniform_buffer,
             0,
             bytemuck::cast_slice(&[axis_uniforms]),
+        );
+
+        // Model uniforms (use scaled VP like cubes)
+        let model_mat = glam::Mat4::IDENTITY;
+        self.model_uniforms.update_matrices(model_mat, vp_scaled);
+        self.queue.write_buffer(
+            &self.model_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[self.model_uniforms]),
+        );
+        // Update model light (camera view position + ambient)
+        let mlight = ModelLightUniform {
+            position: [3.0, 4.0, -2.0],
+            _pad0: 0.0,
+            color: [1.0, 1.0, 1.0],
+            ambient: if self.light_ambient_on { self.ambient_value } else { 0.0 },
+            view_pos: cam_pos_for_hud.to_array(),
+            _pad1: 0.0,
+        };
+        self.queue.write_buffer(
+            &self.model_light_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[mlight]),
         );
 
         // Cubes (instanced): use scaled VP; per-instance model is in instance buffer
@@ -1812,6 +2112,24 @@ impl<'a> State<'a> {
                 0..self.axis_disk_instance_count,
             );
 
+            // Eyeball model
+            if self.show_model {
+                if let (Some(opaque_pipeline), Some(model)) = (&self.model_pipeline, &self.model) {
+                    // Opaque pass
+                    rpass.set_pipeline(opaque_pipeline);
+                    rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
+                    rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+                    model.draw_opaque(&mut rpass);
+                    // Transparent pass (cornea) last
+                    if let Some(tp) = &self.model_transparent_pipeline {
+                        rpass.set_pipeline(tp);
+                        rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
+                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+                        model.draw_transparent(&mut rpass);
+                    }
+                }
+            }
+
             // Cubes (instanced)
             rpass.set_pipeline(&self.cube_pipeline);
             rpass.set_bind_group(0, &self.uniform_bind_group_cube, &[]);
@@ -2038,6 +2356,9 @@ async fn run() {
                             }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::KeyP)) => {
                                 state.show_ground = !state.show_ground;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyM)) => {
+                                state.show_model = !state.show_model;
                             }
                             _ => {}
                         }
