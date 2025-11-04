@@ -362,17 +362,6 @@ struct LightUniform {
     ambient: f32,
 }
 
-// Light uniforms for model.wgsl (single point/directional-like light)
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct ModelLightUniform {
-    position: [f32; 3],
-    _pad0: f32,
-    color: [f32; 3],
-    ambient: f32,
-    view_pos: [f32; 3],
-    _pad1: f32,
-}
 
 // Convert OpenGL's clip space (z: -1..1) to WebGPU's (z: 0..1)
 const OPENGL_TO_WGPU_MATRIX: glam::Mat4 = glam::Mat4::from_cols_array_2d(&[
@@ -459,8 +448,6 @@ struct State<'a> {
     model_uniform_buffer_b: wgpu::Buffer,
     model_uniform_bind_group_b: wgpu::BindGroup,
     model_uniforms: ModelUniforms,
-    model_light_uniform_buffer: wgpu::Buffer,
-    model_light_bind_group: wgpu::BindGroup,
     show_model: bool,
 
     // Camera controls
@@ -1349,20 +1336,7 @@ impl<'a> State<'a> {
             label: Some("model_uniform_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let model_light_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("model_light_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -1437,7 +1411,7 @@ impl<'a> State<'a> {
             label: Some("Model Pipeline Layout"),
             bind_group_layouts: &[
                 &model_uniform_bind_group_layout,
-                &model_light_bind_group_layout,
+                &light_bind_group_layout,
                 &material_bind_group_layout,
             ],
             push_constant_ranges: &[],
@@ -1609,28 +1583,6 @@ impl<'a> State<'a> {
             label: Some("model_uniform_bind_group_b"),
         });
 
-        // Model light uniform (single light + camera position)
-        let cam_init = glam::Vec3::new(0.0, 0.6, -2.5);
-        let mlight = ModelLightUniform {
-            position: [3.0, 4.0, -2.0],
-            _pad0: 0.0,
-            color: [1.0, 1.0, 1.0],
-            ambient: 0.1,
-            view_pos: cam_init.to_array(),
-            _pad1: 0.0,
-        };
-        let model_light_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Model Light Uniform Buffer"),
-            size: std::mem::size_of::<ModelLightUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&model_light_uniform_buffer, 0, bytemuck::cast_slice(&[mlight]));
-        let model_light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &model_light_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: model_light_uniform_buffer.as_entire_binding() }],
-            label: Some("model_light_bind_group"),
-        });
 
         // Load model (OBJ)
         let model = match Model::load(
@@ -1758,8 +1710,6 @@ impl<'a> State<'a> {
             model_uniform_buffer_b,
             model_uniform_bind_group_b,
             model_uniforms,
-            model_light_uniform_buffer,
-            model_light_bind_group,
             show_model: true,
 
             // Camera
@@ -1900,31 +1850,11 @@ impl<'a> State<'a> {
 
         // Model uniforms (use scaled VP like cubes)
         let model_mat = glam::Mat4::IDENTITY;
-        self.model_uniforms.update_matrices(model_mat, vp_scaled);
+self.model_uniforms.update_matrices(model_mat, vp_scaled, cam_pos_for_hud);
         self.queue.write_buffer(
             &self.model_uniform_buffer,
             0,
             bytemuck::cast_slice(&[self.model_uniforms]),
-        );
-        // Update model light to follow global toggles
-        let mut total = glam::Vec3::ZERO;
-        if self.light_red_on { total += glam::Vec3::new(1.0, 0.0, 0.0); }
-        if self.light_green_on { total += glam::Vec3::new(0.0, 1.0, 0.0); }
-        if self.light_blue_on { total += glam::Vec3::new(0.0, 0.0, 1.0); }
-        if self.light_yellow_on { total += glam::Vec3::new(1.0, 1.0, 0.0); }
-        let total_clamped = total.min(glam::Vec3::splat(1.0));
-        let mlight = ModelLightUniform {
-            position: [3.0, 4.0, -2.0],
-            _pad0: 0.0,
-            color: total_clamped.to_array(),
-            ambient: if self.light_ambient_on { self.ambient_value } else { 0.0 },
-            view_pos: cam_pos_for_hud.to_array(),
-            _pad1: 0.0,
-        };
-        self.queue.write_buffer(
-            &self.model_light_uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[mlight]),
         );
 
         // Cubes (instanced): use scaled VP; per-instance model is in instance buffer
@@ -2203,33 +2133,33 @@ impl<'a> State<'a> {
                     let rot_north = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
                     // Left instance -> buffer A
                     let model_mat_a = glam::Mat4::from_translation(instances[0]) * rot_north;
-                    self.model_uniforms.update_matrices(model_mat_a, vp_scaled);
+self.model_uniforms.update_matrices(model_mat_a, vp_scaled, cam_pos_for_hud);
                     self.queue.write_buffer(&self.model_uniform_buffer, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                     rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
-                    rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+rpass.set_bind_group(1, &self.light_bind_group, &[]);
                     model.draw_opaque(&mut rpass);
                     // Right instance -> buffer B
                     let model_mat_b = glam::Mat4::from_translation(instances[1]) * rot_north;
-                    self.model_uniforms.update_matrices(model_mat_b, vp_scaled);
+self.model_uniforms.update_matrices(model_mat_b, vp_scaled, cam_pos_for_hud);
                     self.queue.write_buffer(&self.model_uniform_buffer_b, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                     rpass.set_bind_group(0, &self.model_uniform_bind_group_b, &[]);
-                    rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+rpass.set_bind_group(1, &self.light_bind_group, &[]);
                     model.draw_opaque(&mut rpass);
                     // Transparent pass for both instances
                     if let Some(tp) = &self.model_transparent_pipeline {
                         rpass.set_pipeline(tp);
                         let rot_north = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
                         // Left (A)
-                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[0]) * rot_north, vp_scaled);
+self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[0]) * rot_north, vp_scaled, cam_pos_for_hud);
                         self.queue.write_buffer(&self.model_uniform_buffer, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                         rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
-                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+rpass.set_bind_group(1, &self.light_bind_group, &[]);
                         model.draw_transparent(&mut rpass);
                         // Right (B)
-                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[1]) * rot_north, vp_scaled);
+self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[1]) * rot_north, vp_scaled, cam_pos_for_hud);
                         self.queue.write_buffer(&self.model_uniform_buffer_b, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                         rpass.set_bind_group(0, &self.model_uniform_bind_group_b, &[]);
-                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+rpass.set_bind_group(1, &self.light_bind_group, &[]);
                         model.draw_transparent(&mut rpass);
                     }
                     // Additive cornea specular highlights for both instances
@@ -2237,16 +2167,16 @@ impl<'a> State<'a> {
                         rpass.set_pipeline(sp);
                         let rot_north = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
                         // Left (A)
-                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[0]) * rot_north, vp_scaled);
+self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[0]) * rot_north, vp_scaled, cam_pos_for_hud);
                         self.queue.write_buffer(&self.model_uniform_buffer, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                         rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
-                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+rpass.set_bind_group(1, &self.light_bind_group, &[]);
                         model.draw_transparent_spec(&mut rpass);
                         // Right (B)
-                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[1]) * rot_north, vp_scaled);
+self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[1]) * rot_north, vp_scaled, cam_pos_for_hud);
                         self.queue.write_buffer(&self.model_uniform_buffer_b, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                         rpass.set_bind_group(0, &self.model_uniform_bind_group_b, &[]);
-                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+rpass.set_bind_group(1, &self.light_bind_group, &[]);
                         model.draw_transparent_spec(&mut rpass);
                     }
                 }

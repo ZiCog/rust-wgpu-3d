@@ -567,6 +567,8 @@ pub struct ModelUniforms {
     pub model: [[f32; 4]; 4],
     pub view_proj: [[f32; 4]; 4],
     pub normal_matrix: [[f32; 4]; 4],
+    pub view_pos: [f32; 3],
+    pub _pad2: f32,
 }
 
 impl ModelUniforms {
@@ -575,15 +577,19 @@ impl ModelUniforms {
             model: Mat4::IDENTITY.to_cols_array_2d(),
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             normal_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            view_pos: [0.0, 0.0, 0.0],
+            _pad2: 0.0,
         }
     }
     
-    pub fn update_matrices(&mut self, model: Mat4, view_proj: Mat4) {
+    pub fn update_matrices(&mut self, model: Mat4, view_proj: Mat4, view_pos: Vec3) {
         self.model = model.to_cols_array_2d();
         self.view_proj = view_proj.to_cols_array_2d();
         
         // Calculate normal matrix (inverse transpose of model matrix)
         let inverse = model.inverse();
         self.normal_matrix = inverse.transpose().to_cols_array_2d();
+        self.view_pos = view_pos.to_array();
+        self._pad2 = 0.0;
     }
 }
