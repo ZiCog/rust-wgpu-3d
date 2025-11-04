@@ -104,8 +104,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let specular_strength = pow(max(dot(normal, halfway_dir), 0.0), 32.0);
     let specular = specular_strength * u_light.color * specular_sample;
     
-    // Ambient lighting
-    let ambient = u_light.ambient * u_light.color;
+    // Ambient lighting (independent of colored light toggles)
+    let ambient = vec3<f32>(u_light.ambient);
     
     // Combine lighting
     let final_color = (ambient + diffuse + specular) * diffuse_color.rgb;
@@ -144,12 +144,32 @@ fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
     let fresnel = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - ndotv, 5.0);
     let specular = specular_strength * u_light.color * fresnel * CORNEA_SPECULAR_SCALE;
 
-    let ambient = u_light.ambient * u_light.color;
+    let ambient = vec3<f32>(u_light.ambient);
     // Minimize diffuse tint for glass; emphasize specular
     let base = (ambient * 0.02 + diffuse * 0.05) * diffuse_color.rgb + specular;
     let gamma_corrected = pow(base, vec3<f32>(1.0 / 2.2));
 
-    return vec4<f32>(gamma_corrected, CORNEA_ALPHA);
+return vec4<f32>(gamma_corrected, CORNEA_ALPHA);
+}
+
+// Additive specular-only pass for cornea highlights
+@fragment
+fn fs_cornea_spec(in: VertexOutput) -> @location(0) vec4<f32> {
+    let normal_sample = textureSample(t_normal, s_normal, in.tex_coords).xyz;
+    let normal_tangent = normal_sample * 2.0 - 1.0;
+    let tbn = mat3x3<f32>(in.world_tangent, in.world_bitangent, in.world_normal);
+    let normal = normalize(tbn * normal_tangent);
+
+    let light_dir = normalize(u_light.position - in.world_pos);
+    let view_dir = normalize(u_light.view_pos - in.world_pos);
+    let halfway_dir = normalize(light_dir + view_dir);
+
+    let specular_strength = pow(max(dot(normal, halfway_dir), 0.0), CORNEA_SHININESS);
+    let ndotv = max(dot(normal, view_dir), 0.0);
+    let F0 = vec3<f32>(0.04, 0.04, 0.04);
+    let fresnel = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - ndotv, 5.0);
+    let specular = specular_strength * u_light.color * fresnel * (CORNEA_SPECULAR_SCALE * 0.7);
+    return vec4<f32>(specular, 1.0);
 }
 
 // Simple shader version without normal mapping for debugging

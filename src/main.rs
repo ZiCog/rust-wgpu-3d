@@ -453,8 +453,11 @@ struct State<'a> {
     model: Option<Model>,
     model_pipeline: Option<wgpu::RenderPipeline>,
     model_transparent_pipeline: Option<wgpu::RenderPipeline>,
+    model_cornea_spec_pipeline: Option<wgpu::RenderPipeline>,
     model_uniform_buffer: wgpu::Buffer,
     model_uniform_bind_group: wgpu::BindGroup,
+    model_uniform_buffer_b: wgpu::Buffer,
+    model_uniform_bind_group_b: wgpu::BindGroup,
     model_uniforms: ModelUniforms,
     model_light_uniform_buffer: wgpu::Buffer,
     model_light_bind_group: wgpu::BindGroup,
@@ -1528,6 +1531,58 @@ impl<'a> State<'a> {
             cache: None,
         });
 
+        // Cornea additive specular pipeline
+        let model_cornea_spec_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Model Cornea Spec Pipeline"),
+            layout: Some(&model_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &model_shader,
+                entry_point: "vs_main",
+                buffers: &[ModelVertex::desc()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &model_shader,
+                entry_point: "fs_cornea_spec",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: 1, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        });
+
         // Model uniforms
         let mut model_uniforms = ModelUniforms::new();
         let model_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1540,6 +1595,18 @@ impl<'a> State<'a> {
             layout: &model_uniform_bind_group_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: model_uniform_buffer.as_entire_binding() }],
             label: Some("model_uniform_bind_group"),
+        });
+        // Second uniform buffer/bind group for a second instance
+        let model_uniform_buffer_b = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Model Uniform Buffer B"),
+            size: std::mem::size_of::<ModelUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let model_uniform_bind_group_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &model_uniform_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: model_uniform_buffer_b.as_entire_binding() }],
+            label: Some("model_uniform_bind_group_b"),
         });
 
         // Model light uniform (single light + camera position)
@@ -1663,7 +1730,7 @@ impl<'a> State<'a> {
             light_blue_on: true,
             light_yellow_on: true,
             light_ambient_on: true,
-            ambient_value: 0.08,
+            ambient_value: 0.20,
             world_scale,
             // Plane
             plane_pipeline,
@@ -1685,8 +1752,11 @@ impl<'a> State<'a> {
             model,
             model_pipeline: Some(model_pipeline),
             model_transparent_pipeline: Some(model_transparent_pipeline),
+            model_cornea_spec_pipeline: Some(model_cornea_spec_pipeline),
             model_uniform_buffer,
             model_uniform_bind_group,
+            model_uniform_buffer_b,
+            model_uniform_bind_group_b,
             model_uniforms,
             model_light_uniform_buffer,
             model_light_bind_group,
@@ -2121,17 +2191,63 @@ impl<'a> State<'a> {
             // Eyeball model
             if self.show_model {
                 if let (Some(opaque_pipeline), Some(model)) = (&self.model_pipeline, &self.model) {
-                    // Opaque pass
+                    // Two instances 1.2 world units apart along X (convert to model units via world_scale)
+                    let half_sep_world = 0.6f32;
+                    let half_sep_model = half_sep_world / self.world_scale;
+                    let instances = [
+                        glam::Vec3::new(-half_sep_model, 0.0, 0.0),
+                        glam::Vec3::new(half_sep_model, 0.0, 0.0),
+                    ];
+                    // Opaque pass for both instances
                     rpass.set_pipeline(opaque_pipeline);
+                    let rot_north = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                    // Left instance -> buffer A
+                    let model_mat_a = glam::Mat4::from_translation(instances[0]) * rot_north;
+                    self.model_uniforms.update_matrices(model_mat_a, vp_scaled);
+                    self.queue.write_buffer(&self.model_uniform_buffer, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                     rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
                     rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
                     model.draw_opaque(&mut rpass);
-                    // Transparent pass (cornea) last
+                    // Right instance -> buffer B
+                    let model_mat_b = glam::Mat4::from_translation(instances[1]) * rot_north;
+                    self.model_uniforms.update_matrices(model_mat_b, vp_scaled);
+                    self.queue.write_buffer(&self.model_uniform_buffer_b, 0, bytemuck::cast_slice(&[self.model_uniforms]));
+                    rpass.set_bind_group(0, &self.model_uniform_bind_group_b, &[]);
+                    rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+                    model.draw_opaque(&mut rpass);
+                    // Transparent pass for both instances
                     if let Some(tp) = &self.model_transparent_pipeline {
                         rpass.set_pipeline(tp);
+                        let rot_north = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                        // Left (A)
+                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[0]) * rot_north, vp_scaled);
+                        self.queue.write_buffer(&self.model_uniform_buffer, 0, bytemuck::cast_slice(&[self.model_uniforms]));
                         rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
                         rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
                         model.draw_transparent(&mut rpass);
+                        // Right (B)
+                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[1]) * rot_north, vp_scaled);
+                        self.queue.write_buffer(&self.model_uniform_buffer_b, 0, bytemuck::cast_slice(&[self.model_uniforms]));
+                        rpass.set_bind_group(0, &self.model_uniform_bind_group_b, &[]);
+                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+                        model.draw_transparent(&mut rpass);
+                    }
+                    // Additive cornea specular highlights for both instances
+                    if let Some(sp) = &self.model_cornea_spec_pipeline {
+                        rpass.set_pipeline(sp);
+                        let rot_north = glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                        // Left (A)
+                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[0]) * rot_north, vp_scaled);
+                        self.queue.write_buffer(&self.model_uniform_buffer, 0, bytemuck::cast_slice(&[self.model_uniforms]));
+                        rpass.set_bind_group(0, &self.model_uniform_bind_group, &[]);
+                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+                        model.draw_transparent_spec(&mut rpass);
+                        // Right (B)
+                        self.model_uniforms.update_matrices(glam::Mat4::from_translation(instances[1]) * rot_north, vp_scaled);
+                        self.queue.write_buffer(&self.model_uniform_buffer_b, 0, bytemuck::cast_slice(&[self.model_uniforms]));
+                        rpass.set_bind_group(0, &self.model_uniform_bind_group_b, &[]);
+                        rpass.set_bind_group(1, &self.model_light_bind_group, &[]);
+                        model.draw_transparent_spec(&mut rpass);
                     }
                 }
             }

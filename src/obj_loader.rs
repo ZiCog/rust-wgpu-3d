@@ -414,6 +414,19 @@ impl Model {
             render_pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
         }
     }
+
+    pub fn draw_transparent_spec<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+        // Same geometry subset as transparent; shader decides additive specular
+        for mesh in &self.meshes {
+            if !mesh.transparent { continue; }
+            let material_index = mesh.material_index.unwrap_or(0);
+            let material = self.materials.get(material_index).unwrap_or(&self.materials[0]);
+            render_pass.set_bind_group(2, &material.bind_group, &[]);
+            render_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            render_pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            render_pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
+        }
+    }
 }
 
 async fn load_texture(
