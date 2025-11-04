@@ -94,7 +94,7 @@ impl Model {
         let obj_dir = obj_path.parent().unwrap();
         
         // Load the OBJ file
-        let (models, _obj_materials) = tobj::load_obj(
+        let (models, obj_materials_res) = tobj::load_obj(
             obj_path,
             &tobj::LoadOptions {
                 triangulate: true,
@@ -102,6 +102,7 @@ impl Model {
                 ..Default::default()
             },
         )?;
+        let obj_materials = obj_materials_res?;
 
         // Load materials from MTL file based on the original material data
         let mut materials = Vec::new();
@@ -196,6 +197,22 @@ impl Model {
             }
         }
         let global_center = 0.5 * (global_min + global_max);
+
+        // Build a mapping from tobj material index -> our material index and transparency flag
+        let mut raw_to_our_index: Vec<usize> = vec![0; obj_materials.len()];
+        let mut raw_is_transparent: Vec<bool> = vec![false; obj_materials.len()];
+        for (raw_idx, m) in obj_materials.iter().enumerate() {
+            let name = m.name.as_str();
+            let our_idx = match name {
+                "EyeBlack" => 0,
+                "Eye_Iris" => 1,
+                "Eye_Tranz.001" => 2,
+                "Eye_white" => 3,
+                _ => 0,
+            };
+            raw_to_our_index[raw_idx] = our_idx;
+            raw_is_transparent[raw_idx] = name == "Eye_Tranz.001";
+        }
         
         // Process meshes
         let mut meshes = Vec::new();
@@ -313,10 +330,12 @@ impl Model {
                 usage: wgpu::BufferUsages::INDEX,
             });
             
-            // Determine transparency based on material index (cornea at index 2)
-            let transparent = match mesh.material_id {
-                Some(idx) => idx == 2, // Eye_Tranz.001
-                None => false,
+            // Map to our material index and transparency
+            let (mat_idx_mapped, transparent) = match mesh.material_id {
+                Some(raw_idx) if raw_idx < raw_to_our_index.len() => {
+                    (Some(raw_to_our_index[raw_idx]), raw_is_transparent[raw_idx])
+                }
+                _ => (Some(0), false),
             };
 
             meshes.push(Mesh {
@@ -324,7 +343,7 @@ impl Model {
                 vertex_buffer,
                 index_buffer,
                 num_indices: mesh.indices.len() as u32,
-                material_index: mesh.material_id,
+                material_index: mat_idx_mapped,
                 transparent,
             });
         }

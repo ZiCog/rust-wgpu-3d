@@ -1836,11 +1836,17 @@ impl<'a> State<'a> {
             0,
             bytemuck::cast_slice(&[self.model_uniforms]),
         );
-        // Update model light (camera view position + ambient)
+        // Update model light to follow global toggles
+        let mut total = glam::Vec3::ZERO;
+        if self.light_red_on { total += glam::Vec3::new(1.0, 0.0, 0.0); }
+        if self.light_green_on { total += glam::Vec3::new(0.0, 1.0, 0.0); }
+        if self.light_blue_on { total += glam::Vec3::new(0.0, 0.0, 1.0); }
+        if self.light_yellow_on { total += glam::Vec3::new(1.0, 1.0, 0.0); }
+        let total_clamped = total.min(glam::Vec3::splat(1.0));
         let mlight = ModelLightUniform {
             position: [3.0, 4.0, -2.0],
             _pad0: 0.0,
-            color: [1.0, 1.0, 1.0],
+            color: total_clamped.to_array(),
             ambient: if self.light_ambient_on { self.ambient_value } else { 0.0 },
             view_pos: cam_pos_for_hud.to_array(),
             _pad1: 0.0,

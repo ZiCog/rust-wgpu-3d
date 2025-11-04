@@ -116,7 +116,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(gamma_corrected, diffuse_color.a);
 }
 
-// Transparent fragment for cornea; uses constant alpha
+// Transparent fragment for cornea; boosted specular and alpha
+const CORNEA_ALPHA: f32 = 0.5;
+const CORNEA_SPECULAR_SCALE: f32 = 3.5;
+const CORNEA_SHININESS: f32 = 256.0;
+
 @fragment
 fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
     let diffuse_color = textureSample(t_diffuse, s_diffuse, in.tex_coords);
@@ -133,15 +137,19 @@ fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
     let diffuse_strength = max(dot(normal, light_dir), 0.0);
     let diffuse = diffuse_strength * u_light.color;
 
-    let specular_strength = pow(max(dot(normal, halfway_dir), 0.0), 32.0);
-    let specular = specular_strength * u_light.color * vec3<f32>(0.5);
+    let specular_strength = pow(max(dot(normal, halfway_dir), 0.0), CORNEA_SHININESS);
+    // Fresnel (Schlick)
+    let ndotv = max(dot(normal, view_dir), 0.0);
+    let F0 = vec3<f32>(0.04, 0.04, 0.04); // glass-like
+    let fresnel = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - ndotv, 5.0);
+    let specular = specular_strength * u_light.color * fresnel * CORNEA_SPECULAR_SCALE;
 
     let ambient = u_light.ambient * u_light.color;
-    let final_color = (ambient + diffuse + specular) * diffuse_color.rgb;
-    let gamma_corrected = pow(final_color, vec3<f32>(1.0 / 2.2));
+    // Minimize diffuse tint for glass; emphasize specular
+    let base = (ambient * 0.02 + diffuse * 0.05) * diffuse_color.rgb + specular;
+    let gamma_corrected = pow(base, vec3<f32>(1.0 / 2.2));
 
-    // Constant alpha approximating MTL d ~ 0.17
-    return vec4<f32>(gamma_corrected, 0.17);
+    return vec4<f32>(gamma_corrected, CORNEA_ALPHA);
 }
 
 // Simple shader version without normal mapping for debugging
