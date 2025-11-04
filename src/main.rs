@@ -1,5 +1,5 @@
-use std::iter;
 use instant::Instant;
+use std::iter;
 
 use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
@@ -424,6 +424,7 @@ struct State<'a> {
     plane_index_buffer: wgpu::Buffer,
     uniform_buffer_plane: wgpu::Buffer,
     uniform_bind_group_plane: wgpu::BindGroup,
+    show_ground: bool,
     // Sky
     sky_pipeline: wgpu::RenderPipeline,
     sky_uniform_buffer: wgpu::Buffer,
@@ -439,6 +440,11 @@ struct State<'a> {
     last_cursor_x: f64,
     last_cursor_y: f64,
     rotating: bool,
+    // Orbit camera
+    camera_orbit_mode: bool,
+    orbit_yaw: f32,
+    orbit_pitch: f32,
+    orbit_radius: f32,
 
     start_time: Instant,
     rotation_enabled: bool,
@@ -484,7 +490,8 @@ impl<'a> State<'a> {
                     canvas.set_width(w_px);
                     canvas.set_height(h_px);
                 }
-                let _ = w_px; let _ = h_px; // backing size set on canvas; winit will report new size via events
+                let _ = w_px;
+                let _ = h_px; // backing size set on canvas; winit will report new size via events
             }
         }
 
@@ -633,10 +640,17 @@ impl<'a> State<'a> {
             let r = 0.5 * scale * (3.0f32).sqrt(); // bounding sphere radius
             let mut found = None;
             for _ in 0..2000 {
-                // Sample within world bounds
-                let x = rng.gen_range(-50.0f32..50.0);
-                let z = rng.gen_range(-50.0f32..50.0);
-                let p = glam::Vec2::new(x, z);
+                // Sample uniformly within a circular annulus around the origin.
+                // Keep a clear 10-unit radius and cap at 50 units outward.
+                let r_inner = 10.0f32 + r; // inset by own radius to avoid intruding into the hole
+                let r_outer = 50.0f32 - r; // inset by own radius to keep within outer circle
+                if r_outer <= r_inner {
+                    break;
+                }
+                let rsq = rng.gen_range(r_inner * r_inner..r_outer * r_outer);
+                let rad = rsq.sqrt();
+                let ang = rng.gen_range(0.0f32..std::f32::consts::TAU);
+                let p = glam::Vec2::new(rad * ang.cos(), rad * ang.sin());
                 let margin = 0.1f32;
                 let ok = placed.iter().all(|(q, rq)| {
                     let d2 = (p - *q).length_squared();
@@ -1391,6 +1405,7 @@ impl<'a> State<'a> {
             plane_index_buffer,
             uniform_buffer_plane,
             uniform_bind_group_plane,
+            show_ground: false,
             // Sky
             sky_pipeline,
             sky_uniform_buffer,
@@ -1406,6 +1421,12 @@ impl<'a> State<'a> {
             last_cursor_x: 0.0,
             last_cursor_y: 0.0,
             rotating: false,
+
+            // Orbit camera (disabled by default)
+            camera_orbit_mode: false,
+            orbit_yaw: 0.0,
+            orbit_pitch: 0.1,
+            orbit_radius: 5.0,
 
             start_time: Instant::now(),
             rotation_enabled: true,
@@ -1478,9 +1499,29 @@ impl<'a> State<'a> {
         let aspect = self.config.width as f32 / self.config.height as f32;
         let proj =
             glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect.max(0.001), 0.1, 1000.0);
-        let forward = glam::Vec3::new(self.camera_yaw.sin(), 0.0, self.camera_yaw.cos());
-        let view =
-            glam::Mat4::look_at_rh(self.camera_pos, self.camera_pos + forward, glam::Vec3::Y);
+        // Camera (free vs orbit)
+        let (cam_pos_for_hud, view, sky_yaw) = if self.camera_orbit_mode {
+            let cy = self.orbit_yaw;
+            let cp = self.orbit_pitch.clamp(-1.55, 1.55);
+            let r = self.orbit_radius.max(0.5);
+            let eye = glam::Vec3::new(
+                r * cp.cos() * cy.sin(),
+                r * cp.sin(),
+                r * cp.cos() * cy.cos(),
+            );
+            (
+                eye,
+                glam::Mat4::look_at_rh(eye, glam::Vec3::ZERO, glam::Vec3::Y),
+                self.orbit_yaw,
+            )
+        } else {
+            let forward = glam::Vec3::new(self.camera_yaw.sin(), 0.0, self.camera_yaw.cos());
+            (
+                self.camera_pos,
+                glam::Mat4::look_at_rh(self.camera_pos, self.camera_pos + forward, glam::Vec3::Y),
+                self.camera_yaw,
+            )
+        };
 
         // Triangle on the left (apply world scale)
         let tri_model = glam::Mat4::from_translation(glam::Vec3::new(-0.8, 0.2, 0.0))
@@ -1566,7 +1607,7 @@ impl<'a> State<'a> {
 
         // Sky params (yaw)
         let sky_params = SkyParams {
-            yaw: self.camera_yaw,
+            yaw: sky_yaw,
             _pad: [0.0; 3],
         };
         self.queue.write_buffer(
@@ -1638,17 +1679,34 @@ impl<'a> State<'a> {
             } else {
                 "paused"
             };
+            let cam_mode = if self.camera_orbit_mode {
+                "orbit"
+            } else {
+                "free"
+            };
             let info = format!(
-                "FPS: {:.1}  |  Cam x: {:+.2}  z: {:+.2}\nCubes: {}\nLights: R={} G={} B={} Y={} A={}\nControls:\n- Mouse wheel: move forward/back\n- Left mouse drag: look + move\n- Arrows: yaw left/right, move forward/back\n- S: toggle cube rotation\n- R/G/B/Y: toggle red/green/blue/yellow lights\n- A: toggle ambient light\n- Space: toggle HUD",
+                "FPS: {:.1}  |  CamMode: {}  |  Cam x: {:+.2}  y: {:+.2}  z: {:+.2}\nCubes: {}\nLights: R={} G={} B={} Y={} A={}\nControls:\n- C: toggle camera (free/orbit)\n- P: toggle ground\n- Mouse wheel: {}\n- Left mouse drag: {}\n- Arrows (free): yaw L/R, move F/B\n- Arrows (orbit): yaw L/R, pitch U/D\n- S: toggle cube rotation\n- R/G/B/Y: toggle red/green/blue/yellow lights\n- A: toggle ambient light\n- Space: toggle HUD",
                 self.fps,
-                self.camera_pos.x,
-                self.camera_pos.z,
+                cam_mode,
+                cam_pos_for_hud.x,
+                cam_pos_for_hud.y,
+                cam_pos_for_hud.z,
                 rot_status,
                 if self.light_red_on { "on" } else { "off" },
                 if self.light_green_on { "on" } else { "off" },
                 if self.light_blue_on { "on" } else { "off" },
                 if self.light_yellow_on { "on" } else { "off" },
                 if self.light_ambient_on { "on" } else { "off" },
+                if self.camera_orbit_mode {
+                    "zoom radius"
+                } else {
+                    "move forward/back"
+                },
+                if self.camera_orbit_mode {
+                    "orbit yaw/pitch"
+                } else {
+                    "look + move"
+                },
             );
             self.text_buffer.set_text(
                 &mut self.font_system,
@@ -1659,7 +1717,7 @@ impl<'a> State<'a> {
         }
 
         let frame = self.surface.get_current_texture()?;
-        let view = frame
+        let color_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1673,7 +1731,7 @@ impl<'a> State<'a> {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(self.clear_color),
@@ -1698,12 +1756,15 @@ impl<'a> State<'a> {
             rpass.draw(0..3, 0..1);
 
             // Plane (ground)
-            rpass.set_pipeline(&self.plane_pipeline);
-            rpass.set_bind_group(0, &self.uniform_bind_group_plane, &[]);
-            rpass.set_bind_group(1, &self.light_bind_group, &[]);
-            rpass.set_vertex_buffer(0, self.plane_vertex_buffer.slice(..));
-            rpass.set_index_buffer(self.plane_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            rpass.draw_indexed(0..PLANE_INDICES.len() as u32, 0, 0..1);
+            if self.show_ground {
+                rpass.set_pipeline(&self.plane_pipeline);
+                rpass.set_bind_group(0, &self.uniform_bind_group_plane, &[]);
+                rpass.set_bind_group(1, &self.light_bind_group, &[]);
+                rpass.set_vertex_buffer(0, self.plane_vertex_buffer.slice(..));
+                rpass
+                    .set_index_buffer(self.plane_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                rpass.draw_indexed(0..PLANE_INDICES.len() as u32, 0, 0..1);
+            }
 
             // Axes: cylinders (shafts)
             rpass.set_pipeline(&self.axis_pipeline);
@@ -1794,7 +1855,7 @@ impl<'a> State<'a> {
             let mut hud_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("HUD Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1868,9 +1929,16 @@ async fn run() {
                             MouseScrollDelta::LineDelta(_, y) => y * 0.5,
                             MouseScrollDelta::PixelDelta(p) => (p.y as f32) * 0.005,
                         };
-                        let forward =
-                            glam::Vec3::new(state.camera_yaw.sin(), 0.0, state.camera_yaw.cos());
-                        state.camera_pos += forward * amount;
+                        if state.camera_orbit_mode {
+                            state.orbit_radius = (state.orbit_radius - amount).clamp(0.5, 200.0);
+                        } else {
+                            let forward = glam::Vec3::new(
+                                state.camera_yaw.sin(),
+                                0.0,
+                                state.camera_yaw.cos(),
+                            );
+                            state.camera_pos += forward * amount;
+                        }
                     }
                     WindowEvent::MouseInput {
                         state: btn_state,
@@ -1883,13 +1951,19 @@ async fn run() {
                         if state.rotating {
                             let dx = position.x - state.last_cursor_x;
                             let dy = position.y - state.last_cursor_y;
-                            state.camera_yaw += (dx as f32) * 0.005;
-                            let forward = glam::Vec3::new(
-                                state.camera_yaw.sin(),
-                                0.0,
-                                state.camera_yaw.cos(),
-                            );
-                            state.camera_pos += forward * (-(dy as f32) * 0.01);
+                            if state.camera_orbit_mode {
+                                state.orbit_yaw += (dx as f32) * 0.005;
+                                state.orbit_pitch =
+                                    (state.orbit_pitch - (dy as f32) * 0.005).clamp(-1.55, 1.55);
+                            } else {
+                                state.camera_yaw += (dx as f32) * 0.005;
+                                let forward = glam::Vec3::new(
+                                    state.camera_yaw.sin(),
+                                    0.0,
+                                    state.camera_yaw.cos(),
+                                );
+                                state.camera_pos += forward * (-(dy as f32) * 0.01);
+                            }
                         }
                         state.last_cursor_x = position.x;
                         state.last_cursor_y = position.y;
@@ -1901,27 +1975,48 @@ async fn run() {
                             (ES::Pressed, PhysicalKey::Code(KeyCode::Space)) => {
                                 state.hud_show = !state.hud_show;
                             }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyC)) => {
+                                state.camera_orbit_mode = !state.camera_orbit_mode;
+                            }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowLeft)) => {
-                                state.camera_yaw -= 0.05;
+                                if state.camera_orbit_mode {
+                                    state.orbit_yaw -= 0.05;
+                                } else {
+                                    state.camera_yaw -= 0.05;
+                                }
                             }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowRight)) => {
-                                state.camera_yaw += 0.05;
+                                if state.camera_orbit_mode {
+                                    state.orbit_yaw += 0.05;
+                                } else {
+                                    state.camera_yaw += 0.05;
+                                }
                             }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowUp)) => {
-                                let forward = glam::Vec3::new(
-                                    state.camera_yaw.sin(),
-                                    0.0,
-                                    state.camera_yaw.cos(),
-                                );
-                                state.camera_pos += forward * 0.1;
+                                if state.camera_orbit_mode {
+                                    state.orbit_pitch =
+                                        (state.orbit_pitch + 0.05).clamp(-1.55, 1.55);
+                                } else {
+                                    let forward = glam::Vec3::new(
+                                        state.camera_yaw.sin(),
+                                        0.0,
+                                        state.camera_yaw.cos(),
+                                    );
+                                    state.camera_pos += forward * 0.1;
+                                }
                             }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::ArrowDown)) => {
-                                let forward = glam::Vec3::new(
-                                    state.camera_yaw.sin(),
-                                    0.0,
-                                    state.camera_yaw.cos(),
-                                );
-                                state.camera_pos -= forward * 0.1;
+                                if state.camera_orbit_mode {
+                                    state.orbit_pitch =
+                                        (state.orbit_pitch - 0.05).clamp(-1.55, 1.55);
+                                } else {
+                                    let forward = glam::Vec3::new(
+                                        state.camera_yaw.sin(),
+                                        0.0,
+                                        state.camera_yaw.cos(),
+                                    );
+                                    state.camera_pos -= forward * 0.1;
+                                }
                             }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::KeyS)) => {
                                 state.rotation_enabled = !state.rotation_enabled;
@@ -1940,6 +2035,9 @@ async fn run() {
                             }
                             (ES::Pressed, PhysicalKey::Code(KeyCode::KeyA)) => {
                                 state.light_ambient_on = !state.light_ambient_on;
+                            }
+                            (ES::Pressed, PhysicalKey::Code(KeyCode::KeyP)) => {
+                                state.show_ground = !state.show_ground;
                             }
                             _ => {}
                         }
