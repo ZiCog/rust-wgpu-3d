@@ -4,6 +4,15 @@ use image::{DynamicImage, GenericImageView};
 use std::path::{Path, PathBuf};
 use wgpu::util::DeviceExt;
 
+#[cfg(target_arch = "wasm32")]
+mod embed {
+    // Embed eyeball OBJ, MTL and textures for the web build
+    pub const EYE_OBJ: &[u8] = include_bytes!("../assets/obj/eyeball/eyeball.obj");
+    pub const EYE_MTL: &[u8] = include_bytes!("../assets/obj/eyeball/eyeball.mtl");
+    pub const EYE_TEX_D: &[u8] = include_bytes!("../assets/obj/eyeball/textures/Eye_D.jpg");
+    pub const EYE_TEX_N: &[u8] = include_bytes!("../assets/obj/eyeball/textures/Eye_N.jpg");
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ModelVertex {
@@ -91,18 +100,10 @@ impl Model {
         path: P,
     ) -> Result<Self> {
         let obj_path = path.as_ref();
-        let obj_dir = obj_path.parent().unwrap();
-        
-        // Load the OBJ file
-        let (models, obj_materials_res) = tobj::load_obj(
-            obj_path,
-            &tobj::LoadOptions {
-                triangulate: true,
-                single_index: true,
-                ..Default::default()
-            },
-        )?;
-        let obj_materials = obj_materials_res?;
+        let obj_dir = obj_path.parent().unwrap_or_else(|| Path::new("."));
+
+        // Load the OBJ + MTL (platform-specific: file I/O on native, embedded bytes on web)
+        let (models, obj_materials) = load_obj_with_materials(obj_path).await?;
 
         // Load materials from MTL file based on the original material data
         let mut materials = Vec::new();
@@ -119,17 +120,26 @@ impl Model {
         for (mat_name, default_color) in material_configs {
             let diffuse_path = obj_dir.join("textures").join("Eye_D.jpg");
             let normal_path = obj_dir.join("textures").join("Eye_N.jpg");
-            
+
+            // On web, textures are embedded; on native, read from filesystem with fallback defaults
+            #[cfg(target_arch = "wasm32")]
+            let diffuse = load_texture(device, queue, &diffuse_path).await?;
+            #[cfg(not(target_arch = "wasm32"))]
             let diffuse = if diffuse_path.exists() {
                 load_texture(device, queue, &diffuse_path).await?
             } else {
                 create_default_texture(device, queue, default_color)
             };
+
+            #[cfg(target_arch = "wasm32")]
+            let normal = load_texture(device, queue, &normal_path).await?;
+            #[cfg(not(target_arch = "wasm32"))]
             let normal = if normal_path.exists() {
                 load_texture(device, queue, &normal_path).await?
             } else {
                 create_default_texture(device, queue, [128, 128, 255, 255])
             };
+
             let specular = create_default_texture(device, queue, default_color);
             
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -429,6 +439,7 @@ impl Model {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn load_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -438,10 +449,65 @@ async fn load_texture(
     Ok(create_texture_from_image(device, queue, &img, Some(path.to_str().unwrap())))
 }
 
+#[cfg(target_arch = "wasm32")]
+async fn load_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    path: &Path,
+) -> Result<Texture> {
+    use image::ImageFormat;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let bytes: Option<&'static [u8]> = match name {
+        "Eye_D.jpg" => Some(embed::EYE_TEX_D),
+        "Eye_N.jpg" => Some(embed::EYE_TEX_N),
+        _ => None,
+    };
+    if let Some(b) = bytes {
+        let img = image::load_from_memory_with_format(b, ImageFormat::Jpeg)?;
+        Ok(create_texture_from_image(device, queue, &img, Some(name)))
+    } else {
+        // Fallback: solid color
+        Ok(create_default_texture(device, queue, [255, 255, 255, 255]))
+    }
+}
+
 fn resolve_texture_path(base: &Path, p: &str) -> PathBuf {
     // Normalize Windows-style backslashes in MTL paths
     let normalized = p.replace('\\', "/");
     base.join(normalized)
+}
+
+// Platform-specific OBJ+MTL loading
+#[cfg(not(target_arch = "wasm32"))]
+async fn load_obj_with_materials(
+    obj_path: &Path,
+) -> Result<(Vec<tobj::Model>, Vec<tobj::Material>)> {
+    let (models, materials_res) = tobj::load_obj(
+        obj_path,
+        &tobj::LoadOptions { triangulate: true, single_index: true, ..Default::default() },
+    )?;
+    let materials = materials_res?;
+    Ok((models, materials))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn load_obj_with_materials(
+    _obj_path: &Path,
+) -> Result<(Vec<tobj::Model>, Vec<tobj::Material>)> {
+    use std::io::{BufReader, Cursor};
+    // Read embedded OBJ/MTL bytes
+    let mut obj_reader = BufReader::new(Cursor::new(embed::EYE_OBJ));
+    let load_opts = tobj::LoadOptions { triangulate: true, single_index: true, ..Default::default() };
+    let (models, materials_res) = tobj::load_obj_buf_async(
+        &mut obj_reader,
+        &load_opts,
+        |_mtl_path: String| async move {
+            let mut mtl_reader = BufReader::new(Cursor::new(embed::EYE_MTL));
+            tobj::load_mtl_buf(&mut mtl_reader)
+        },
+    ).await?;
+    let materials = materials_res?;
+    Ok((models, materials))
 }
 
 fn create_texture_from_image(
