@@ -119,10 +119,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let h1 = normalize(l1 + view_dir);
     let h2 = normalize(l2 + view_dir);
     let h3 = normalize(l3 + view_dir);
-    let s0 = pow(max(dot(normal, h0), 0.0), 32.0);
-    let s1 = pow(max(dot(normal, h1), 0.0), 32.0);
-    let s2 = pow(max(dot(normal, h2), 0.0), 32.0);
-    let s3 = pow(max(dot(normal, h3), 0.0), 32.0);
+    var s0 = pow(max(dot(normal, h0), 0.0), 32.0);
+    var s1 = pow(max(dot(normal, h1), 0.0), 32.0);
+    var s2 = pow(max(dot(normal, h2), 0.0), 32.0);
+    var s3 = pow(max(dot(normal, h3), 0.0), 32.0);
+    // Gate specular so lights behind the surface don't contribute
+    s0 = select(0.0, s0, nd0 > 0.0);
+    s1 = select(0.0, s1, nd1 > 0.0);
+    s2 = select(0.0, s2, nd2 > 0.0);
+    s3 = select(0.0, s3, nd3 > 0.0);
     let specular = (s0 * u_lights.color0
                   + s1 * u_lights.color1
                   + s2 * u_lights.color2
@@ -169,10 +174,15 @@ fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
     let h1 = normalize(l1 + view_dir);
     let h2 = normalize(l2 + view_dir);
     let h3 = normalize(l3 + view_dir);
-    let s0 = pow(max(dot(normal, h0), 0.0), CORNEA_SHININESS);
-    let s1 = pow(max(dot(normal, h1), 0.0), CORNEA_SHININESS);
-    let s2 = pow(max(dot(normal, h2), 0.0), CORNEA_SHININESS);
-    let s3 = pow(max(dot(normal, h3), 0.0), CORNEA_SHININESS);
+    var s0 = pow(max(dot(normal, h0), 0.0), CORNEA_SHININESS);
+    var s1 = pow(max(dot(normal, h1), 0.0), CORNEA_SHININESS);
+    var s2 = pow(max(dot(normal, h2), 0.0), CORNEA_SHININESS);
+    var s3 = pow(max(dot(normal, h3), 0.0), CORNEA_SHININESS);
+    // Gate specular to front-facing light only
+    s0 = select(0.0, s0, nd0 > 0.0);
+    s1 = select(0.0, s1, nd1 > 0.0);
+    s2 = select(0.0, s2, nd2 > 0.0);
+    s3 = select(0.0, s3, nd3 > 0.0);
     // Fresnel (Schlick)
     let ndotv = max(dot(normal, view_dir), 0.0);
     let F0 = vec3<f32>(0.04, 0.04, 0.04); // glass-like
@@ -185,7 +195,8 @@ fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
     let base = (ambient * 0.02 + diffuse * 0.05) * diffuse_color.rgb + specular;
     let gamma_corrected = pow(base, vec3<f32>(1.0 / 2.2));
 
-    return vec4<f32>(gamma_corrected, CORNEA_ALPHA);
+    // Output premultiplied-alpha color to match pipeline blending
+    return vec4<f32>(gamma_corrected * CORNEA_ALPHA, CORNEA_ALPHA);
 }
 
 // Additive specular-only pass for cornea highlights
@@ -207,10 +218,19 @@ fn fs_cornea_spec(in: VertexOutput) -> @location(0) vec4<f32> {
     let h1 = normalize(l1 + view_dir);
     let h2 = normalize(l2 + view_dir);
     let h3 = normalize(l3 + view_dir);
-    let s0 = pow(max(dot(normal, h0), 0.0), CORNEA_SHININESS);
-    let s1 = pow(max(dot(normal, h1), 0.0), CORNEA_SHININESS);
-    let s2 = pow(max(dot(normal, h2), 0.0), CORNEA_SHININESS);
-    let s3 = pow(max(dot(normal, h3), 0.0), CORNEA_SHININESS);
+    var s0 = pow(max(dot(normal, h0), 0.0), CORNEA_SHININESS);
+    var s1 = pow(max(dot(normal, h1), 0.0), CORNEA_SHININESS);
+    var s2 = pow(max(dot(normal, h2), 0.0), CORNEA_SHININESS);
+    var s3 = pow(max(dot(normal, h3), 0.0), CORNEA_SHININESS);
+    // Gate specular to front-facing light only
+    let nd0 = max(dot(normal, l0), 0.0);
+    let nd1 = max(dot(normal, l1), 0.0);
+    let nd2 = max(dot(normal, l2), 0.0);
+    let nd3 = max(dot(normal, l3), 0.0);
+    s0 = select(0.0, s0, nd0 > 0.0);
+    s1 = select(0.0, s1, nd1 > 0.0);
+    s2 = select(0.0, s2, nd2 > 0.0);
+    s3 = select(0.0, s3, nd3 > 0.0);
 
     let ndotv = max(dot(normal, view_dir), 0.0);
     let F0 = vec3<f32>(0.04, 0.04, 0.04);
