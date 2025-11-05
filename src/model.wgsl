@@ -52,8 +52,7 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tex_coords: vec2<f32>,
-    @location(3) tangent: vec3<f32>,
-    @location(4) bitangent: vec3<f32>,
+    @location(3) tangent: vec4<f32>, // xyz=tangent, w=handedness
 }
 
 struct VertexOutput {
@@ -74,10 +73,12 @@ fn vs_main(vertex: VertexInput) -> VertexOutput {
     out.clip_position = u_model.view_proj * world_position;
     out.world_pos = world_position.xyz;
     
-    // Transform normals, tangents, and bitangents
+    // Transform normals, tangents, and derive bitangent from handedness
     out.world_normal = normalize((u_model.normal_matrix * vec4<f32>(vertex.normal, 0.0)).xyz);
-    out.world_tangent = normalize((u_model.normal_matrix * vec4<f32>(vertex.tangent, 0.0)).xyz);
-    out.world_bitangent = normalize((u_model.normal_matrix * vec4<f32>(vertex.bitangent, 0.0)).xyz);
+    let t_world = normalize((u_model.normal_matrix * vec4<f32>(vertex.tangent.xyz, 0.0)).xyz);
+    out.world_tangent = t_world;
+    let sign = vertex.tangent.w;
+    out.world_bitangent = normalize(cross(out.world_normal, t_world)) * sign;
     
     out.tex_coords = vertex.tex_coords;
     
@@ -249,8 +250,9 @@ fn vs_simple(vertex: VertexInput) -> VertexOutput {
     out.clip_position = u_model.view_proj * world_position;
     out.world_pos = world_position.xyz;
     out.world_normal = normalize((u_model.normal_matrix * vec4<f32>(vertex.normal, 0.0)).xyz);
-    out.world_tangent = vec3<f32>(0.0);
-    out.world_bitangent = vec3<f32>(0.0);
+    let t_world = normalize((u_model.normal_matrix * vec4<f32>(vertex.tangent.xyz, 0.0)).xyz);
+    out.world_tangent = t_world;
+    out.world_bitangent = normalize(cross(out.world_normal, t_world)) * vertex.tangent.w;
     out.tex_coords = vertex.tex_coords;
     
     return out;
