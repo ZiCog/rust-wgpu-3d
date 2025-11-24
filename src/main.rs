@@ -533,13 +533,9 @@ impl<'a> State<'a> {
             .await
             .expect("No suitable GPU adapters found on the system!");
 
-        // Work around WebGPU limit name mismatches across browser versions by
-        // requesting conservative limits on the web.
-        let required_limits = if cfg!(target_arch = "wasm32") {
-            wgpu::Limits::downlevel_webgl2_defaults()
-        } else {
-            wgpu::Limits::default()
-        };
+        // Use adapter-supported limits verbatim to maximize compatibility across GPUs/backends.
+        let supported = adapter.limits();
+        let required_limits = supported;
 
         let (device, queue) = adapter
             .request_device(
